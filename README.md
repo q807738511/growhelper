@@ -134,6 +134,8 @@ echo -n '<token>' > data/gitcode_token && chmod 600 data/gitcode_token
 | `star` | Star 记账超时 / 缺令牌 / 接口报错 |
 | `practice` | 云端实践选不到体验版或点不到「立即进入」 |
 
+已实测的是 OneBot 通道；`wecom` / `feishu` / `serverchan` / `bark` / `ntfy` / `json` 走通用 webhook 报文，配置项齐全但未逐一实测。
+
 OneBot v11 推送（NapCat / Lagrange / SnowLuma 等实现均可）：
 
 ```
