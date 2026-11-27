@@ -1,0 +1,7 @@
+data/
+wheelhouse/*
+!wheelhouse/.gitkeep
+.env
+__pycache__/
+*.pyc
+*.log
