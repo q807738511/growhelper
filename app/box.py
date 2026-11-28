@@ -7,9 +7,11 @@
 - GM_* 的 shim 用 .developer.huaweicloud.com 上的 cookie 存键值，
   这样 flow 状态能跨 grow / harmonybp / devstation / *.workspace 传递。
 """
+import http.client
 import json
 import os
 import signal
+import socket
 import sys
 import threading
 import time
@@ -32,10 +34,13 @@ PRACTICE_PAGE = HARMONY + "cloud/version-select"
 HANDS_ON = "https://hands-on-agent.developer.huaweicloud.com/#tasks"
 BASE = "https://grow-dataset.developer.huaweicloud.com/api/v1/hdgrowservice"
 
+VERSION = "0.1.1"
 PORT = int(os.getenv("BOX_PORT", "8799"))
 VNC_PORT = os.getenv("VNC_PORT", "8898")
+# noVNC/websockify 只在容器内监听（host 网络下绑 127.0.0.1 = 仅本机可达），对外统一走 BOX_PORT
+VNC_HOSTPORT = os.getenv("VNC_HOSTPORT", "127.0.0.1:%s" % VNC_PORT)
 KEEPALIVE_MIN = int(os.getenv("KEEPALIVE_MIN", "5"))
-RUN_AT = os.getenv("RUN_AT", "08:05")
+RUN_AT = os.getenv("RUN_AT", "00:10")
 POLL_SEC = int(os.getenv("LOGIN_POLL_SEC", "20"))
 PRACTICE_WAIT_MIN = int(os.getenv("PRACTICE_WAIT_MIN", "10"))
 
@@ -331,7 +336,7 @@ def inpage(page, url, method="GET", body=None):
 def api(page, url, method="GET", body=None):
     r = inpage(page, url, method, body)
     if r["status"] == 401:
-        raise AuthExpired("401")
+        raise AuthExpired("HTTP 401 %s" % ((r.get("text") or "")[:120] or "(空响应)"))
     if r["status"] == 0:
         raise RuntimeError(r["text"][:120])
     try:
@@ -409,29 +414,39 @@ def mark_daily_done(day):
         log("写 daily_done 失败：%s" % e)
 
 
-def probe_alive():
-    """在 grow 域页面上探活。被踢回登录页时先导航回首页再判，避免把「页面漂移」当成掉登录。"""
+def probe_alive(tries=3, gap=4):
+    """探活。掉登录必须「连续多次、且每次都重新导航后才仍 401」才认定，
+    否则一次瞬时 401（网关抖动 / cookie 轮换竞态）会误报成掉登录。"""
     ensure_pages()
     page = PAGES["grow"]
-    for attempt in (1, 2):
+    last = None
+    for attempt in range(1, max(1, tries) + 1):
         try:
             return grow_info()
-        except AuthExpired:
-            if attempt == 2:
-                raise
-            try:
-                if "grow.developer.huaweicloud.com" not in (page.url or ""):
-                    log("探活页不在成长中心域（%s），先导航回来" % (page.url or "")[:70])
-                page.goto(GROW, wait_until="domcontentloaded", timeout=60000)
-                idle(2)
-            except Exception as e:
-                if "has been closed" in str(e):
-                    raise BrowserDead(str(e))
-                log("探活页导航失败：%s" % e)
+        except BrowserDead:
+            raise
+        except AuthExpired as e:
+            last = e
+            log("探活 %d/%d 仍未登录：%s" % (attempt, tries, str(e)[:120]))
         except Exception as e:
             if "has been closed" in str(e) or "Target page" in str(e):
                 raise BrowserDead(str(e))
-            raise
+            last = e
+            log("探活 %d/%d 异常：%s" % (attempt, tries, str(e)[:110]))
+        if attempt >= tries:
+            break
+        try:
+            if "grow.developer.huaweicloud.com" not in (page.url or ""):
+                log("探活页不在成长中心域（%s），先导航回来" % (page.url or "")[:70])
+            page.goto(GROW, wait_until="domcontentloaded", timeout=30000)
+        except Exception as e:
+            if "has been closed" in str(e) or "Target page" in str(e):
+                raise BrowserDead(str(e))
+            log("探活页导航失败：%s" % str(e)[:90])
+        idle(gap)
+    if isinstance(last, AuthExpired):
+        raise last
+    raise last if isinstance(last, Exception) else AuthExpired("未知原因")
 
 
 SECONDARY_JS = """() => {
@@ -451,18 +466,35 @@ SECONDARY_JS = """() => {
 def auto_relogin():
     """掉登录时用浏览器里已保存的账号密码自动填并提交（密码永远不由我输入，来自 Chrome 密码库）。"""
     log("尝试自动重新登录（依赖浏览器已保存的账号密码自动填充）")
+    # 先复核一次：很多「掉登录」是瞬时误报，会话其实没死，那就不要折腾登录页
+    try:
+        info = probe_alive(tries=1)
+        STATE.update(state="live", user=info.get("domain_name"), points=info.get("total_points"))
+        log("重登前复核：会话仍有效（%s / %s 分），跳过重登" % (STATE["user"], STATE["points"]))
+        return True
+    except BrowserDead:
+        raise
+    except AuthExpired:
+        pass
+    except Exception as e:
+        log("重登前复核异常（继续尝试重登）：%s" % str(e)[:90])
+    deadline = time.time() + 150          # 整体预算，避免卡在一次登录上十分钟
     tmp = None
     try:
         tmp = _CTX.new_page()
-        tmp.goto(AUTH_URL, wait_until="domcontentloaded", timeout=60000)
+        tmp.set_default_timeout(15000)
+        tmp.goto(AUTH_URL, wait_until="domcontentloaded", timeout=30000)
     except Exception as e:
-        log("打不开登录页：%s" % e)
+        log("打不开登录页：%s" % str(e)[:110])
         return False
     ok = False
     try:
         st = {}
         clicked = False
         for i in range(15):
+            if time.time() > deadline:
+                log("自动重登超时（150 秒），放弃这一轮")
+                break
             idle(2000)
             try:
                 st = tmp.evaluate(LOGIN_PROBE_JS)
@@ -521,7 +553,7 @@ def auto_relogin():
                     break
         try:
             page = PAGES["grow"]
-            page.goto(GROW, wait_until="domcontentloaded", timeout=60000)
+            page.goto(GROW, wait_until="domcontentloaded", timeout=30000)
             idle(2)
             info = grow_info()
             STATE.update(state="live", user=info.get("domain_name"), points=info.get("total_points"))
@@ -1197,7 +1229,7 @@ function load(){
     $('#tmeta').textContent = s.error ? ('汇总失败：'+s.error) : (s.at ? ('数据时间 '+s.at) : '');
     $('#log').textContent=(d.log||[]).join('\\n');
     $('#foot').textContent='每 15 秒自动刷新 · JSON: /status · /api/summary';
-    $('#vnc').href='http://'+location.hostname+':'+(d.vnc_port||8898)+'/vnc.html?autoconnect=1&resize=scale';
+    $('#vnc').href=location.origin+'/vnc.html?autoconnect=1&resize=scale';
   }).catch(function(e){ $('#stx').textContent='面板连不上容器'; });
 }
 function post(p){
@@ -1226,6 +1258,84 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    # ---- 单端口：/console 控制台、/vnc.html + /websockify 反代到容器内 websockify ----
+    def _backend(self):
+        host, _, port = VNC_HOSTPORT.rpartition(":")
+        return host or "127.0.0.1", int(port)
+
+    def _proxy_http(self):
+        """把 noVNC 的静态资源（vnc.html / app/* / core/* / vendor/*）原样反代回来。"""
+        host, port = self._backend()
+        try:
+            conn = http.client.HTTPConnection(host, port, timeout=15)
+            conn.request("GET", self.path, headers={"Host": "%s:%d" % (host, port)})
+            resp = conn.getresponse()
+            body = resp.read()
+        except Exception as e:
+            self._send(json.dumps({"error": "vnc backend 不可用：%s" % str(e)[:120]}, ensure_ascii=False), code=502)
+            return
+        try:
+            self.send_response(resp.status)
+            for k, v in resp.getheaders():
+                if k.lower() in ("transfer-encoding", "connection", "content-length", "keep-alive"):
+                    continue
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _relay_ws(self):
+        """WebSocket 升级请求：原样透传给容器内 websockify，然后双向裸转发。"""
+        host, port = self._backend()
+        try:
+            backend = socket.create_connection((host, port), timeout=10)
+        except Exception as e:
+            self._send(json.dumps({"error": "websockify 不可达：%s" % str(e)[:120]}, ensure_ascii=False), code=502)
+            return
+        head = "%s %s %s\r\n" % (self.command, self.path, self.request_version)
+        head += "".join("%s: %s\r\n" % (k, v) for k, v in self.headers.items()) + "\r\n"
+        try:
+            backend.sendall(head.encode("latin-1"))
+        except Exception as e:
+            log("WS 握手中转失败：%s" % str(e)[:110])
+            try:
+                backend.close()
+            except Exception:
+                pass
+            return
+
+        def pump(src, dst):
+            try:
+                while True:
+                    data = src.recv(65536)
+                    if not data:
+                        break
+                    dst.sendall(data)
+            except Exception:
+                pass
+            finally:
+                try:
+                    dst.shutdown(socket.SHUT_WR)
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=pump, args=(self.connection, backend), daemon=True)
+        t.start()
+        pump(backend, self.connection)
+        t.join(timeout=2)
+        try:
+            backend.close()
+        except Exception:
+            pass
+        self.close_connection = True
+
     def do_GET(self):
         if self.path.startswith("/eval"):
             q = parse_qs(urlparse(self.path).query)
@@ -1244,10 +1354,22 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.startswith("/status"):
             self._send(json.dumps(STATE, ensure_ascii=False, indent=1))
-        elif self.path in ("/", "/index.html"):
+            return
+        path = urlparse(self.path).path
+        if path == "/" or path == "/index.html":
+            self.send_response(302)
+            self.send_header("Location", "/console")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path.rstrip("/") == "/console":
             self._send(PAGE_HTML, "text/html; charset=utf-8")
+            return
+        # 其余路径都属于 noVNC（/vnc.html 及其静态资源、/websockify 的 WS 升级）
+        if (self.headers.get("Upgrade") or "").lower() == "websocket":
+            self._relay_ws()
         else:
-            self._send('{"error":"not found"}', code=404)
+            self._proxy_http()
 
     def do_POST(self):
         if self.path.startswith("/alert-test"):
@@ -1312,36 +1434,54 @@ def bye(signum, frame):
 
 
 def wait_login():
+    """掉登录后的自愈循环。
+
+    顺序是「先自动重登，重登也失败才告警」——以前是第一眼 401 就推送，
+    于是网关抖一下就误报（2026-11-28 11:50 那次，用户去看时登录其实好好的）。
+    现在要求：连续 3 轮探活都失败，或本轮已经尝试过重登且失败，才推告警。
+    """
+    fails = 0
     while True:
         try:
-            info = probe_alive()
+            info = probe_alive(tries=2)
             STATE.update(state="live", user=info.get("domain_name"), points=info.get("total_points"))
             log("登录态有效：%s / %s 分" % (STATE["user"], STATE["points"]))
+            if fails:
+                log("✅ 登录态自愈：之前 %d 轮探活误判，实际会话正常，未做任何登录动作" % fails)
             dump_cookies(_CTX)
             try:
                 refresh_summary()
             except Exception as e:
                 log("汇总面板数据失败：%s" % str(e)[:90])
             return True
-        except AuthExpired:
+        except AuthExpired as e:
+            fails += 1
             if STATE["state"] != "need_login":
                 STATE["state"] = "need_login"
-                log("未登录 → 打开 http://<NAS>:%s/vnc.html 手动登录一次（只需一次）" % VNC_PORT)
-            notify("login", "登录态失效且自动重登没成功。打开控制台 %s/ → 「打开远程桌面」手动登录一次" % PUBLIC_URL,
-                   once_key="need-login")
+                log("探活未登录（%s）→ 进入自愈流程" % str(e)[:90])
+            tried = False
             if time.time() - LOGIN_TRY["last"] > 1200:
                 LOGIN_TRY["last"] = time.time()
+                tried = True
+                log("自动重登（第 %d 轮失败后触发）" % fails)
                 try:
                     if auto_relogin():
+                        fails = 0
                         continue
                 except BrowserDead:
                     raise
-                except Exception as e:
-                    log("自动登录异常：%s" % e)
+                except Exception as ex:
+                    log("自动登录异常：%s" % str(ex)[:110])
+            if tried or fails >= 3:
+                notify("login",
+                       "登录态连续 %d 轮探活失败，自动重登也没成功。打开控制台 %s/console →「打开远程桌面」手动登录一次"
+                       % (fails, PUBLIC_URL), once_key="need-login")
+            else:
+                log("暂不告警：第 %d 轮失败，先重试（可能是瞬时误报）" % fails)
         except BrowserDead:
             raise
         except Exception as e:
-            log("探活异常：%s" % e)
+            log("探活异常（不计入掉登录）：%s" % str(e)[:110])
         idle(POLL_SEC)
 
 
@@ -1351,7 +1491,8 @@ def main():
     load_alerts()
     threading.Thread(target=serve_status, daemon=True).start()
     threading.Thread(target=watchdog, daemon=True).start()
-    log("浏览器盒启动：显示 :99，noVNC :%s，状态 :%d" % (VNC_PORT, PORT))
+    log("growhelper %s 启动：显示 :99，noVNC 内部 :%s，对外单端口 :%d（/console 控制台，/vnc.html 远程桌面）"
+        % (VERSION, VNC_PORT, PORT))
 
     with sync_playwright() as pw:
         ctx = pw.chromium.launch_persistent_context(

@@ -5,6 +5,8 @@
 一个容器跑完全套：有头 Chromium、noVNC 远程桌面、定时任务、网页控制台、告警推送。
 首次在远程桌面里手动登录一次，之后每天 00:10 自动开跑、每 5 分钟保活一次，出问题把告警推到手机。
 
+**只对外开一个端口**（`8799`）：`/console` 是控制台，`/vnc.html` 是远程桌面，两者同源，VNC 的 WebSocket 也走同一个端口，不需要额外端口做转发。
+
 ![控制台](docs/console.png)
 
 **为什么不是普通脚本**
@@ -35,7 +37,7 @@ docker compose up -d --build
 ### 方式二：docker pull + docker run
 
 ```bash
-docker pull q807738511/growhelper:0.1.0
+docker pull q807738511/growhelper:0.1.1
 
 mkdir -p ~/growhelper/data && cd ~/growhelper
 
@@ -46,23 +48,25 @@ docker run -d --name growhelper \
   -e VNC_PASS=changeme \
   -e TZ=Asia/Shanghai \
   -v "$PWD/data:/app/data" \
-  q807738511/growhelper:0.1.0
+  q807738511/growhelper:0.1.1
 ```
 
-镜像标签：`0.1.0` 固定版本，`latest` 跟随最新发布。
+镜像标签：`0.1.1` 固定版本，`latest` 跟随最新发布。
 
 ### 入口
 
 | 入口 | 地址 |
 | --- | --- |
-| 控制台 | `http://<host>:8799/` |
-| 远程桌面（VNC） | `http://<host>:8898/vnc.html?autoconnect=1&resize=scale` |
+| 控制台 | `http://<host>:8799/console` |
+| 远程桌面（VNC） | `http://<host>:8799/vnc.html?autoconnect=1&resize=scale` |
+
+`/` 会跳到 `/console`。VNC 用的 websockify 只在容器内 `127.0.0.1:8898` 监听，外部一律经 8799 反代（`/vnc.html`、`/app/*` 静态资源、`/websockify` 的 WebSocket 升级请求）。
 
 **首次必须人工登录一次**：打开远程桌面 → 在容器里的浏览器打开站点 → 输入账号密码 → 若弹出「二次验证 / 保护账户登录」提示，选择**不保护账户登录**。看到控制台状态变成「在线 · <账号>」即成功，之后不再需要人工介入。
 
 ## 控制台
 
-米黄色静态页面，每 15 秒自动刷新，无前端依赖。
+路径 `/console`，米黄色静态页面，每 15 秒自动刷新，无前端依赖。
 
 - 顶部：状态灯与账号、四个按钮（打开远程桌面 / 重新登录 / 补 Star 任务 / 立即跑一次）
 - KPI：当前积分、今日完成 N/N、最后保活时间、数据时间
@@ -103,7 +107,8 @@ JSON 端点：`GET /api/summary`、`GET /status`；动作：`POST /run`、`POST 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `VNC_PASS` | `changeme` | 远程桌面密码 |
-| `VNC_PORT` / `BOX_PORT` | `8898` / `8799` | noVNC / 控制台端口 |
+| `BOX_PORT` | `8799` | 唯一对外端口（控制台 + VNC 都在这） |
+| `VNC_PORT` | `8898` | 容器内 websockify 端口，只绑 `127.0.0.1`，不用对外开放 |
 | `PUBLIC_URL` | `http://127.0.0.1:8799` | 控制台对外地址，用于告警文案里的链接 |
 | `KEEPALIVE_MIN` | `5` | 保活间隔（分钟） |
 | `RUN_AT` | `00:10` | 每日任务启动时间 |
@@ -149,7 +154,8 @@ Authorization: Bearer {ONEBOT_TOKEN}
 ## 稳定性设计
 
 - **会话落盘**：登录成功与每次保活后把 cookie 写入 `data/cookies.json`，重启或重建容器免登录。
-- **三层自愈**：登录态失效 → 自动重登（20 分钟节流）；浏览器或标签页死亡 → 落盘 cookie 后进程退出，交给 `restart: unless-stopped` 拉起；主循环 240 秒无心跳 → 同样自我重启。
+- **掉登录判定要连续确认**：单次 401 常常是网关抖动或 cookie 轮换竞态（实测 2026-11-28 11:50 那次，进后台看会话其实好好的）。现在探活会重新导航后重试 3 次，只有连续 3 轮都失败、且自动重登也没成功才推告警；恢复时日志会写「登录态自愈…未做任何登录动作」。
+- **三层自愈**：登录态失效 → 先复核会话是否真的没了（有效就跳过），再自动重登（20 分钟节流，整体 150 秒预算）；浏览器或标签页死亡 → 落盘 cookie 后进程退出，交给 `restart: unless-stopped` 拉起；主循环 240 秒无心跳 → 同样自我重启。
 - **日任务幂等**：完成日期写 `data/daily_done.txt`，重复触发不会重复跑。
 - **单线程约束**：Playwright 同步 API 只能在主线程使用，HTTP 线程只投递队列、绝不碰浏览器对象。
 - **状态读写不使用 `page.evaluate`**：切换执行上下文时会永久挂住，改用 Playwright 的 cookie API；页面交互一律 `wait_for_selector` + `locator.click`。
@@ -187,6 +193,13 @@ data/                      运行期数据（cookie / 报告 / 告警 / 日任�
 仅供个人学习与自用。使用即表示你了解：自动化操作第三方平台可能违反其用户协议，账号风险由使用者承担；本项目不提供绕过验证码或风控的能力，也不做批量伪造交互。请勿用于商业用途或代他人刷分。
 
 ## 变更
+
+**0.1.1**
+
+- 单端口：`/console` 控制台 + `/vnc.html` 远程桌面同源同端口（8799），VNC 的 WebSocket 也经同一端口反代；容器内 websockify 改为只监听 `127.0.0.1:8898`，不再对外开第二个端口
+- 修登录态误报：探活改为「重新导航后连续重试」，401 会带响应体进日志；连续 3 轮失败或重登失败才告警
+- 自动重登前先复核会话，仍有效就直接跳过（不再折腾登录页）；重登整体 150 秒预算，避免卡住主循环
+- `RUN_AT` 默认值统一为 `00:10`；镜像补上 `tools/` 到 `/app/browser`（用户脚本注入不再报缺失）
 
 **0.1.0**
 

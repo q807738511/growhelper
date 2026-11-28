@@ -1,7 +1,7 @@
 services:
   growhelper:
     # 已发布镜像；改了源码想自己构建就用 docker compose up -d --build
-    image: ${IMAGE:-q807738511/growhelper:0.1.0}
+    image: ${IMAGE:-q807738511/growhelper:0.1.1}
     build:
       context: .
     container_name: growhelper
@@ -11,6 +11,7 @@ services:
     shm_size: "1gb"
     environment:
       VNC_PASS: ${VNC_PASS:-changeme}
+      # VNC 只在容器内监听，对外统一走 BOX_PORT：/console 控制台、/vnc.html 远程桌面
       VNC_PORT: "8898"
       BOX_PORT: "8799"
       PUBLIC_URL: ${PUBLIC_URL:-http://127.0.0.1:8799}

@@ -28,8 +28,10 @@ RUN if ls /tmp/wheels/*.whl >/dev/null 2>&1; then \
 
 WORKDIR /app
 COPY app /app/app
+# 可选的用户脚本：容器内注入用（缺失也能跑，只是少了 devspace 的 DOM 流程）
+COPY tools /app/browser
 COPY box/entry.sh /entry.sh
 RUN chmod +x /entry.sh && mkdir -p /app/data
 
-EXPOSE 8898 8799
+EXPOSE 8799
 ENTRYPOINT ["/entry.sh"]

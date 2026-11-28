@@ -24,8 +24,8 @@ if grep -q "could not obtain listening port" /tmp/x11vnc.log 2>/dev/null; then
   exit 1
 fi
 
-echo "[entry] noVNC on 0.0.0.0:${VNC_PORT:-8898} -> 127.0.0.1:$RFB"
-websockify --web=/usr/share/novnc "0.0.0.0:${VNC_PORT:-8898}" "localhost:$RFB" >/tmp/websockify.log 2>&1 &
+echo "[entry] noVNC 内部 127.0.0.1:${VNC_PORT:-8898}（对外统一由 ${BOX_PORT:-8799} 反代 /vnc.html）"
+websockify --web=/usr/share/novnc "127.0.0.1:${VNC_PORT:-8898}" "localhost:$RFB" >/tmp/websockify.log 2>&1 &
 
 echo "[entry] 启动 box 主循环"
 exec python -m app.box
