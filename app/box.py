@@ -10,11 +10,13 @@
 import http.client
 import json
 import os
+import re
 import signal
 import socket
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,7 +36,7 @@ PRACTICE_PAGE = HARMONY + "cloud/version-select"
 HANDS_ON = "https://hands-on-agent.developer.huaweicloud.com/#tasks"
 BASE = "https://grow-dataset.developer.huaweicloud.com/api/v1/hdgrowservice"
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 PORT = int(os.getenv("BOX_PORT", "8799"))
 VNC_PORT = os.getenv("VNC_PORT", "8898")
 # noVNC/websockify 只在容器内监听（host 网络下绑 127.0.0.1 = 仅本机可达），对外统一走 BOX_PORT
@@ -55,6 +57,16 @@ ONEBOT_TARGET = os.getenv("ONEBOT_TARGET", "").strip()
 ONEBOT_TYPE = os.getenv("ONEBOT_TYPE", "private").strip().lower()   # private | group
 GITCODE_TOKEN = os.getenv("GITCODE_TOKEN", "").strip()
 SUMMARY_MIN = int(os.getenv("SUMMARY_MIN", "10"))
+
+# AI 云原生开发实践中心（知行实操实验室，SPA）
+AIDEV = os.getenv("AIDEV_URL", "https://aidevbp.developer.huaweicloud.com").rstrip("/")
+AIDEV_API = AIDEV + "/api/v1"
+AIDEV_ISSUE_REPO = os.getenv("AIDEV_ISSUE_REPO", "Lingxi-HandsOn/PracticeHub").strip()
+
+# 可选的 LLM 接入：控制台里配置，落 data/ai_config.json；环境变量优先于文件默认值
+AI_FILE = DATA / "ai_config.json"
+AI_DEFAULTS = {"enabled": False, "base": "", "model": "", "key": "", "temperature": 0.6}
+AI_LAST = {"at": None, "ok": None, "msg": ""}
 STATE.update({"alerts": [], "tasks": [], "summary": {}, "star": None, "alerted": {}})
 PAGES = {}
 _CTX = None
@@ -246,6 +258,26 @@ def pump_jobs():
             try:
                 ok = auto_relogin()
                 out = {"ok": bool(ok), "state": STATE.get("state"), "points": STATE.get("points")}
+            except Exception as e:
+                out = {"ok": False, "error": str(e)[:200]}
+            finally:
+                BUSY = False
+            with JOB_CV:
+                job["result"] = out
+                job["done"] = True
+                JOB_CV.notify_all()
+            continue
+        if job.get("kind") == "aidev":
+            BUSY = True
+            try:
+                ok1 = ai_native_case_daily()
+                ok2 = ai_native_issue_weekly()
+                try:
+                    refresh_summary()
+                except Exception:
+                    pass
+                out = {"ok": bool(ok1 or ok2), "case": bool(ok1), "issue": bool(ok2),
+                       "points": STATE.get("points")}
             except Exception as e:
                 out = {"ok": False, "error": str(e)[:200]}
             finally:
@@ -1009,6 +1041,443 @@ def star_case_daily():
     return False
 
 
+# ---------------- 可选的 LLM 接入（控制台配置，落 data/ai_config.json） ----------------
+
+def ai_config():
+    """环境变量做初始值，控制台保存的文件覆盖它（控制台改完立刻生效）。"""
+    cfg = dict(AI_DEFAULTS)
+    env = {"enabled": os.getenv("AI_ENABLED", "") == "1",
+           "base": os.getenv("AI_BASE", "").strip(),
+           "model": os.getenv("AI_MODEL", "").strip(),
+           "key": os.getenv("AI_KEY", "").strip()}
+    cfg.update({k: v for k, v in env.items() if v not in ("", False)})
+    try:
+        disk = json.loads(AI_FILE.read_text())
+        if isinstance(disk, dict):
+            for k in AI_DEFAULTS:
+                if k in disk and disk[k] not in (None, ""):
+                    cfg[k] = disk[k]
+    except Exception:
+        pass
+    return cfg
+
+
+def ai_save(data):
+    cfg = ai_config()
+    if "enabled" in data:
+        cfg["enabled"] = bool(data.get("enabled"))
+    for k in ("base", "model"):
+        if k in data:
+            cfg[k] = str(data.get(k) or "").strip()
+    if data.get("key"):
+        cfg["key"] = str(data["key"]).strip()
+    try:
+        cfg["temperature"] = max(0.0, min(2.0, float(data.get("temperature") or cfg.get("temperature") or 0.6)))
+    except Exception:
+        pass
+    try:
+        AI_FILE.parent.mkdir(parents=True, exist_ok=True)
+        AI_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=1))
+        os.chmod(AI_FILE, 0o600)
+    except Exception as e:
+        log("写 AI 配置失败：%s" % e)
+    return cfg
+
+
+def ai_ready():
+    cfg = ai_config()
+    return bool(cfg.get("enabled") and cfg.get("base") and cfg.get("model"))
+
+
+def ai_chat(messages, max_tokens=700, timeout=60):
+    """OpenAI 兼容 /chat/completions；只用于生成 Issue 文案，失败一律回落模板。"""
+    cfg = ai_config()
+    if not (cfg.get("base") and cfg.get("model")):
+        raise RuntimeError("AI 未配置接口地址或模型")
+    base = cfg["base"].rstrip("/")
+    url = base if base.endswith("/chat/completions") else base + "/chat/completions"
+    body = {"model": cfg["model"], "messages": messages,
+            "temperature": cfg.get("temperature") or 0.6, "max_tokens": max_tokens}
+    headers = {"Content-Type": "application/json"}
+    if cfg.get("key"):
+        headers["Authorization"] = "Bearer %s" % cfg["key"]
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            j = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise RuntimeError("HTTP %s %s" % (e.code, e.read().decode("utf-8", "replace")[:160]))
+    return ((j.get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
+
+
+# ---------------- AI 云原生开发实践中心（aidevbp） ----------------
+
+def aidev_page():
+    page = PAGES.get("aidev")
+    try:
+        if page is not None and not page.is_closed():
+            return page
+    except Exception:
+        pass
+    fresh = _CTX.new_page()
+    fresh.goto(AIDEV + "/practices", wait_until="domcontentloaded", timeout=60000)
+    PAGES["aidev"] = fresh
+    return fresh
+
+
+def aidev_call(page, path, method="GET", body=None, token=None):
+    """站内 API。带 Bearer 时用它，不带就靠 cookie（案例列表就是公开的）。"""
+    return page.evaluate(
+        """async ([path, method, tok, body]) => {
+            try {
+                const h = {'Content-Type': 'application/json', 'Accept': 'application/json'};
+                if (tok) h['Authorization'] = 'Bearer ' + tok;
+                const r = await fetch(path, {method, credentials: 'include', headers: h,
+                    body: body ? JSON.stringify(body) : undefined});
+                return {status: r.status, text: (await r.text()).slice(0, 60000)};
+            } catch (e) { return {status: 0, text: 'FETCH_FAIL ' + e}; }
+        }""",
+        [path, method, token, body],
+    )
+
+
+def aidev_json(page, path, method="GET", body=None, token=None):
+    r = aidev_call(page, path, method, body, token)
+    try:
+        return json.loads(r["text"])
+    except Exception:
+        raise RuntimeError("非 JSON HTTP %s %s @ %s" % (r["status"], (r["text"] or "")[:90], path))
+
+
+def aidev_token(page):
+    """站点自己的 JWT 存在 localStorage；没有就用华为云 cookie 换一个（等同首次访问）。"""
+    try:
+        tok = page.evaluate("() => localStorage.getItem('practicehub.access_token')")
+    except Exception:
+        tok = None
+    if tok:
+        return tok
+    try:
+        info = grow_info()
+        j = aidev_json(page, AIDEV_API + "/auth/huawei/eui-session", "POST",
+                       {"huawei_cloud_id": info.get("id"),
+                        "domain_id": info.get("domain_id"),
+                        "username": info.get("domain_name") or "developer"})
+        tok = ((j.get("data") or {}) or {}).get("access_token")
+        if tok:
+            page.evaluate("t => localStorage.setItem('practicehub.access_token', t)", tok)
+        return tok
+    except Exception as e:
+        log("取实践中心 token 失败：%s" % str(e)[:90])
+        return None
+
+
+def _grow_task(tag):
+    recs = grow_tasks().get("records") or []
+    return next((x for x in recs if x.get("task_tag") == tag), None)
+
+
+def _aidev_binding(page, token):
+    try:
+        return (aidev_json(page, AIDEV_API + "/growth/gitcode/binding", token=token).get("data") or {})
+    except Exception as e:
+        log("查 GitCode 绑定失败：%s" % str(e)[:80])
+        return {}
+
+
+def gitcode_logged_in():
+    """gitcode.com 首页匿名也能看，所以用 /api/v5/user 判网页登录态（200 = 已登录）。"""
+    page = _CTX.new_page()
+    try:
+        page.goto("https://gitcode.com/", wait_until="domcontentloaded", timeout=45000)
+        r = page.evaluate("""async () => {
+            try {
+                const r = await fetch('/api/v5/user', {credentials: 'include',
+                    headers: {'Accept': 'application/json'}});
+                return {status: r.status, text: (await r.text()).slice(0, 160)};
+            } catch (e) { return {status: 0, text: String(e)}; }
+        }""")
+        return (r.get("status") == 200), "api/v5/user HTTP %s" % r.get("status")
+    except Exception as e:
+        return False, str(e)[:100]
+    finally:
+        try:
+            page.close()
+        except Exception:
+            pass
+
+
+def aidev_bind_gitcode(page):
+    """一次性 OAuth：拿 authorize_url → 容器浏览器里点「授权」→ 回跳后确认 bound。"""
+    tok = aidev_token(page)
+    if not tok:
+        return False, "拿不到实践中心 token"
+    b = _aidev_binding(page, tok)
+    if b.get("bound"):
+        return True, "已绑定 %s" % json.dumps(b.get("binding") or {}, ensure_ascii=False)[:140]
+    try:
+        j = aidev_json(page, AIDEV_API + "/growth/gitcode/authorize", "POST", {}, tok)
+    except Exception as e:
+        return False, "authorize 失败：%s" % str(e)[:100]
+    url = (j.get("data") or {}).get("authorize_url") or j.get("authorize_url")
+    if not url:
+        return False, "authorize 没返回 authorize_url：%s" % str(j)[:120]
+    log("打开 GitCode 授权页：%s" % url[:100])
+    oauth = _CTX.new_page()
+    try:
+        oauth.goto(url, wait_until="domcontentloaded", timeout=60000)
+        oauth.bring_to_front()
+        for i in range(12):
+            idle(2)
+            if "code=" in (oauth.url or "") or "callback" in (oauth.url or ""):
+                break
+            done = False
+            for sel in ("button:has-text('同意授权')", "button:has-text('授权')",
+                        "a:has-text('同意授权')", "a:has-text('授权')", "text=同意授权"):
+                try:
+                    el = oauth.locator(sel).first
+                    if el.count() and el.is_visible():
+                        el.click(timeout=5000)
+                        log("已点击 GitCode 授权按钮（%s）" % sel)
+                        done = True
+                        break
+                except Exception:
+                    continue
+            if done:
+                break
+        for i in range(10):
+            idle(3)
+            b = _aidev_binding(page, tok)
+            if b.get("bound"):
+                log("✅ GitCode 已绑定：%s" % json.dumps(b.get("binding") or {}, ensure_ascii=False)[:160])
+                return True, "bound"
+        return False, "OAuth 后仍未 bound（末页 %s）" % (oauth.url or "")[:100]
+    finally:
+        try:
+            oauth.close()
+        except Exception:
+            pass
+
+
+def _practice_for_repo(page, repo):
+    """挑一个引用该仓的实践案例，给 Issue 内容当依据。"""
+    try:
+        j = aidev_json(page, AIDEV_API + "/practices?page=1&page_size=100")
+        items = ((j.get("data") or {}).get("items")) or []
+    except Exception:
+        return None
+    name = repo.split("/")[-1].lower()
+    for it in items:
+        if name in (it.get("gitcode_repo_url") or "").lower():
+            return it
+    return items[0] if items else None
+
+
+def _issue_by_ai(practice, repo):
+    """让模型写一条 Issue：要求「标题：xxx」开头 + 空行 + Markdown 正文，避免 JSON 截断。"""
+    p = practice or {}
+    try:
+        sys_p = ("你是资深开发者，正在给一个开源实践项目提一条真实、具体、可执行的 Issue。"
+                 "输出格式固定：第一行是「标题：」加不超过 40 字的中文标题，然后空一行，"
+                 "之后是 Markdown 正文（含现象/建议、期望结果）。"
+                 "不要输出 JSON、不要输出解释或思考过程，不要编造不存在的文件路径、报错日志或版本号。")
+        usr = ("仓库：https://gitcode.com/%s\n关联实践案例：%s\n案例简介：%s\n预计耗时：%s\n"
+               "请提一条偏向「文档或步骤可执行性」的改进建议。" %
+               (repo, p.get("title") or "（未知）", (p.get("description") or "")[:500],
+                p.get("estimated_time") or "（未知）"))
+        txt = ai_chat([{"role": "system", "content": sys_p}, {"role": "user", "content": usr}],
+                      max_tokens=1500)
+        if not txt:
+            raise RuntimeError("空回复")
+        lines = [ln.strip() for ln in txt.replace("\r", "").split("\n")]
+        title, body_lines, seen = "", [], False
+        for ln in lines:
+            m = re.match(r"^\**(?:标题|Title)\**\s*[:：]\s*(.+)$", ln, re.I)
+            if m and not seen:
+                title = m.group(1).strip(" *`\"'")
+                seen = True
+                continue
+            if seen:
+                body_lines.append(ln)
+        body = "\n".join(body_lines).strip()
+        if not title or len(body) < 20:
+            # 兜底：第一行当标题，其余当正文
+            raw = [ln for ln in lines if ln]
+            if len(raw) >= 2:
+                title = title or raw[0][:80].strip(" *`\"'")
+                body = body or "\n".join(raw[1:]).strip()
+        if len(title) >= 3 and len(body) >= 20:
+            log("AI 生成 Issue 文案：%s" % title)
+            return title[:80], body
+        log("AI 返回内容太短，回落模板")
+    except Exception as e:
+        log("AI 生成 Issue 失败，回落模板：%s" % str(e)[:100])
+    return None
+
+
+def _issue_by_template(practice, repo):
+    p = practice or {}
+    title = p.get("title") or "实践案例"
+    head = ("建议：为「%s」补充常见环境问题的排障说明" % title)[:78]
+    body = ("按实践手册操作 `%s` 时，不同环境（例如无图形界面的服务器、"
+            "或依赖版本较旧的发行版）容易卡在环境准备这一步，手册里没有对应的排障入口。\n\n"
+            "**建议**\n\n"
+            "1. 在手册开头增加「前置条件」清单：所需工具、最低版本、权限要求；\n"
+            "2. 增加一节「常见问题」，覆盖路径差异、权限不足、依赖缺失三类情况；\n"
+            "3. 给关键命令标注预期的输出，便于读者判断是否执行成功。\n\n"
+            "**期望结果**：读者遇到环境差异时能自行定位，而不必中断实践。\n\n"
+            "---\n本 Issue 由 growhelper 自动提交，如不需要可直接关闭。" % title)
+    return head, body
+
+
+def gitcode_post(path, body):
+    tok = _gtoken()
+    if not tok:
+        return {"__error": "缺 GITCODE_TOKEN"}
+    req = urllib.request.Request(
+        GITCODE_API + path, data=json.dumps(body).encode(), method="POST",
+        headers={"PRIVATE-TOKEN": tok, "Content-Type": "application/json",
+                 "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            raw = r.read()
+            return json.loads(raw) if raw.strip() else True
+    except urllib.error.HTTPError as e:
+        return {"__error": "HTTP %s %s" % (e.code, e.read().decode("utf-8", "replace")[:160])}
+    except Exception as e:
+        return {"__error": str(e)[:120]}
+
+
+def ai_native_case_daily():
+    """体验AI云原生实践案例 30 分/天：真打开一个带【开始实践】的案例，停留满 30 秒再点按钮。"""
+    log("AI云原生案例：查今日任务状态")
+    try:
+        hit = _grow_task("ai_native_daily_case")
+        if hit and hit.get("is_finish"):
+            log("体验AI云原生实践案例 今日已完成，跳过")
+            return True
+    except AuthExpired:
+        raise
+    except Exception as e:
+        log("查案例任务失败：%s" % e)
+
+    page = aidev_page()
+    page.bring_to_front()
+    try:
+        j = aidev_json(page, AIDEV_API + "/practices?page=1&page_size=100")
+        items = ((j.get("data") or {}).get("items")) or []
+    except Exception as e:
+        log("拉实践案例列表失败：%s" % str(e)[:90])
+        return False
+    cands = [it for it in items
+             if it.get("status") == "published" and it.get("start_button_enabled")]
+    if not cands:
+        log("没有找到带【开始实践】的案例")
+        return False
+    pick = cands[int(time.strftime("%Y%m%d")) % len(cands)]
+    log("选中案例：%s（%s）" % (pick.get("title"), pick.get("id")))
+
+    try:
+        page.goto("%s/practices/%s" % (AIDEV, pick.get("id")),
+                  wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector(".start-button", timeout=40000, state="visible")
+    except Exception as e:
+        log("打不开案例详情：%s" % str(e)[:90])
+        return False
+
+    # 服务端按 dwell_ms 判 30 秒，页面必须在可见状态真停留
+    for _ in range(36):
+        idle(1)
+        try:
+            if page.evaluate("() => document.visibilityState") != "visible":
+                page.bring_to_front()
+        except Exception:
+            pass
+
+    try:
+        btn = page.locator(".start-button").first
+        if btn.get_attribute("disabled") is not None:
+            log("【开始实践】按钮不可用（该案例已下线），本轮放弃")
+            return False
+        btn.click(timeout=12000)
+        log("已点击【开始实践】")
+    except Exception as e:
+        log("点【开始实践】失败：%s" % str(e)[:90])
+        return False
+
+    for i in range(9):
+        idle(20)
+        try:
+            hit = _grow_task("ai_native_daily_case")
+            if hit and hit.get("is_finish"):
+                log("✅ 体验AI云原生实践案例 30 分已到账")
+                return True
+        except Exception:
+            pass
+    log("3 分钟内未确认案例任务到账（下轮保活继续查）")
+    return False
+
+
+def ai_native_issue_weekly():
+    """给AI云原生开发实践中心提 Issue 60 分/周：先确保 GitCode 绑定，再提一条有依据的 Issue。"""
+    log("AI云原生 Issue：查本周状态")
+    try:
+        hit = _grow_task("ai_native_weekly_issue")
+        if hit and hit.get("is_finish"):
+            log("AI云原生 Issue 本周已完成，跳过")
+            return True
+    except AuthExpired:
+        raise
+    except Exception as e:
+        log("查 Issue 任务失败：%s" % e)
+
+    page = aidev_page()
+    page.bring_to_front()
+    logged, where = gitcode_logged_in()
+    if not logged:
+        log("GitCode 网页未登录（%s），跳过绑与提交" % where)
+        notify("issue",
+               "容器里的浏览器还没登录 GitCode，Issue 任务做不了。打开 %s/console →「打开远程桌面」，"
+               "在浏览器地址栏打开 gitcode.com 登录一次（用已绑定 GitCode 的账号），"
+               "之后程序会自动完成「绑定 GitCode」并每周提一条 Issue" % PUBLIC_URL,
+               once_key="aidev-gitcode-login")
+        return False
+    ok, msg = aidev_bind_gitcode(page)
+    if not ok:
+        notify("issue",
+               "GitCode 还没绑定到 AI 云原生实践中心，Issue 任务做不了（%s）。"
+               "打开 %s/console →「打开远程桌面」，在实践中心首页点一次「绑定 GitCode」" % (msg, PUBLIC_URL),
+               once_key="aidev-bind")
+        return False
+
+    repo = AIDEV_ISSUE_REPO
+    practice = _practice_for_repo(page, repo)
+    made = _issue_by_ai(practice, repo) if ai_ready() else None
+    if not made:
+        made = _issue_by_template(practice, repo)
+    title, body = made
+    log("提交 Issue → %s：%s" % (repo, title))
+    res = gitcode_post("/repos/%s/issues" % repo, {"title": title, "body": body})
+    if not res or (isinstance(res, dict) and res.get("__error")):
+        log("GitCode 提 Issue 失败：%s" % str(res)[:160])
+        notify("issue", "GitCode 提 Issue 失败：%s" % str(res)[:120], once_key="aidev-issue-fail")
+        return False
+    iid = res.get("iid") or res.get("number") or res.get("id") if isinstance(res, dict) else None
+    log("✅ 已提交 Issue #%s：%s" % (iid, title))
+
+    for i in range(15):
+        idle(20)
+        try:
+            hit = _grow_task("ai_native_weekly_issue")
+            if hit and hit.get("is_finish"):
+                log("✅ AI云原生 Issue 60 分已到账")
+                return True
+        except Exception:
+            pass
+    log("5 分钟内未确认 Issue 任务到账（下轮保活继续查）")
+    return False
+
+
 def refresh_summary():
     """把任务/积分汇总到 STATE，供 WebUI 面板读取（HTTP 线程不碰 Playwright）。"""
     try:
@@ -1078,6 +1547,27 @@ def run_daily(today, force=False):
             log("Star 环节异常：%s" % e)
     else:
         log("跳过 Star 任务（DO_STAR=0）")
+    if os.getenv("DO_AIDEV", "1") == "1":
+        try:
+            ai_native_case_daily()
+        except AuthExpired:
+            STATE["state"] = "need_login"
+            log("AI云原生案例环节登录态失效")
+        except BrowserDead:
+            raise
+        except Exception as e:
+            log("AI云原生案例环节异常：%s" % e)
+        try:
+            ai_native_issue_weekly()
+        except AuthExpired:
+            STATE["state"] = "need_login"
+            log("AI云原生 Issue 环节登录态失效")
+        except BrowserDead:
+            raise
+        except Exception as e:
+            log("AI云原生 Issue 环节异常：%s" % e)
+    else:
+        log("跳过 AI 云原生实践中心任务（DO_AIDEV=0）")
     try:
         tasks = harmony_tasks()
         cp = next((t for t in tasks if t.get("task_key") == "cloud-practice"), None)
@@ -1183,6 +1673,10 @@ pre{background:#f3e8cd;border:1px solid var(--line);border-radius:8px;padding:10
 .alert{background:#fbeedd;border:1px solid #e6cfa9;color:#8a5a1d;border-radius:8px;padding:9px 12px;margin-bottom:8px;font-size:13px}
 .alert b{color:#a8601a}
 .muted{color:var(--dim);font-size:12px}
+.inp{background:#fffdf7;border:1px solid var(--line);border-radius:6px;padding:7px 9px;font:inherit;color:inherit;flex:1;min-width:200px}
+.airow{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:9px}
+.airow>label{color:var(--dim);font-size:12px;min-width:64px}
+label.chk{display:flex;align-items:center;gap:6px;color:var(--fg);font-size:13px;min-width:auto}
 </style>
 <div class=wrap>
 <header>
@@ -1192,6 +1686,7 @@ pre{background:#f3e8cd;border:1px solid var(--line);border-radius:8px;padding:10
   <a class=btn id=vnc target=_blank>打开远程桌面</a>
   <button class=ghost id=relogin>重新登录</button>
   <button class=ghost id=star>补 Star 任务</button>
+  <button class=ghost id=aidev>补 AI 云原生</button>
   <button id=run>立即跑一次</button>
 </header>
 <div class=grid id=kpi></div>
@@ -1199,6 +1694,18 @@ pre{background:#f3e8cd;border:1px solid var(--line);border-radius:8px;padding:10
 <div class=card><h2>任务状态</h2>
   <table id=tasks><thead><tr><th>来源</th><th>任务</th><th>分值</th><th>周期</th><th>状态</th></tr></thead><tbody></tbody></table>
   <div class=muted id=tmeta style="margin-top:8px"></div>
+</div>
+<div class=card><h2>AI 接入（可选 · 只用于生成 Issue 文案）</h2>
+  <div class=airow><label>接口地址</label><input class=inp id=ai_base placeholder="https://api.openai.com/v1（任何 OpenAI 兼容端点）"></div>
+  <div class=airow><label>模型</label><input class=inp id=ai_model placeholder="gpt-4o-mini / deepseek-v4.1-flash …"></div>
+  <div class=airow><label>API Key</label><input class=inp id=ai_key type=password placeholder="留空表示不修改已保存的 Key"></div>
+  <div class=airow>
+    <label class=chk><input type=checkbox id=ai_on> 启用 AI 生成</label>
+    <button id=ai_save>保存配置</button>
+    <button class=ghost id=ai_test>测试连接</button>
+    <span class=muted id=ai_state>读取中…</span>
+  </div>
+  <div class=muted>不启用也能正常跑，Issue 内容用内置模板。启用后会把「关联案例的标题与简介」发给所配置的模型，生成一条更具体的建议。</div>
 </div>
 <div class=card><h2>运行日志</h2><pre id=log></pre></div>
 <div class=muted id=foot></div>
@@ -1240,6 +1747,30 @@ function post(p){
 $('#run').onclick=function(){post('/run')};
 $('#relogin').onclick=function(){post('/relogin')};
 $('#star').onclick=function(){post('/star')};
+$('#aidev').onclick=function(){post('/aidev')};
+function loadAI(){
+  fetch('/api/ai',{cache:'no-store'}).then(function(r){return r.json()}).then(function(d){
+    $('#ai_base').value=d.base||''; $('#ai_model').value=d.model||''; $('#ai_on').checked=!!d.enabled;
+    var s=d.enabled?(d.has_key?'已启用':'已启用，但缺 API Key'):'未启用';
+    if(d.last&&d.last.at){s+=' · 最近测试 '+String(d.last.at).slice(11)+' '+(d.last.ok?'成功':'失败')}
+    $('#ai_state').textContent=s;
+  }).catch(function(){ $('#ai_state').textContent='读取失败' });
+}
+$('#ai_save').onclick=function(){
+  fetch('/api/ai',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({enabled:$('#ai_on').checked,base:$('#ai_base').value,
+                         model:$('#ai_model').value,key:$('#ai_key').value})})
+  .then(function(r){return r.json()}).then(function(){ $('#ai_key').value=''; loadAI() })
+  .catch(function(){ $('#ai_state').textContent='保存失败' });
+};
+$('#ai_test').onclick=function(){
+  $('#ai_state').textContent='测试中…';
+  fetch('/api/ai/test',{method:'POST'}).then(function(r){return r.json()}).then(function(d){
+    if(d.ok){ $('#ai_state').textContent='连接正常：'+d.reply; loadAI() }
+    else { $('#ai_state').textContent='失败：'+(d.error||'未知错误') }
+  }).catch(function(){ $('#ai_state').textContent='测试请求失败' });
+};
+loadAI();
 load();setInterval(load,15000);
 </script>"""
 
@@ -1342,6 +1873,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps(self._eval(q.get("t", ["harm"])[0], q.get("js", [""])[0]),
                                   ensure_ascii=False, default=str))
             return
+        if self.path.startswith("/api/ai"):
+            cfg = ai_config()
+            self._send(json.dumps({"enabled": bool(cfg.get("enabled")), "base": cfg.get("base") or "",
+                                   "model": cfg.get("model") or "", "has_key": bool(cfg.get("key")),
+                                   "last": AI_LAST}, ensure_ascii=False))
+            return
         if self.path.startswith("/api/summary"):
             self._send(json.dumps({
                 "state": STATE.get("state"), "user": STATE.get("user"),
@@ -1372,10 +1909,44 @@ class Handler(BaseHTTPRequestHandler):
             self._proxy_http()
 
     def do_POST(self):
+        if self.path.startswith("/api/ai"):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b"{}"
+            test = self.path.startswith("/api/ai/test")
+            if test:
+                try:
+                    cfg = ai_config()
+                    txt = ai_chat([{"role": "user",
+                                    "content": "只回复两个字：通了"}], max_tokens=24, timeout=30)
+                    AI_LAST.update(at=time.strftime("%Y-%m-%d %H:%M:%S"), ok=True,
+                                   msg="%s / %s" % (cfg.get("model"), (txt or "")[:40]))
+                    self._send(json.dumps({"ok": True, "reply": (txt or "")[:80]},
+                                          ensure_ascii=False))
+                except Exception as e:
+                    AI_LAST.update(at=time.strftime("%Y-%m-%d %H:%M:%S"), ok=False, msg=str(e)[:160])
+                    self._send(json.dumps({"ok": False, "error": str(e)[:200]}, ensure_ascii=False))
+                return
+            try:
+                data = json.loads(raw or b"{}")
+                if not isinstance(data, dict):
+                    data = {}
+            except Exception:
+                data = {}
+            cfg = ai_save(data)
+            self._send(json.dumps({"ok": True, "enabled": bool(cfg.get("enabled")),
+                                   "has_key": bool(cfg.get("key")),
+                                   "model": cfg.get("model") or ""}, ensure_ascii=False))
+            return
         if self.path.startswith("/alert-test"):
             ok = notify("test", "这是一条测试告警：webhook 通了（%s）" % (ALERT_KIND or "json"))
             self._send(json.dumps({"sent": bool(ok), "webhook": bool(ALERT_WEBHOOK),
                                    "kind": ALERT_KIND}, ensure_ascii=False))
+            return
+        if self.path.startswith("/aidev"):
+            with JOB_CV:
+                JOBS.append({"kind": "aidev", "result": None, "done": False})
+                JOB_CV.notify_all()
+            self._send('{"queued":true,"note":"会真打开案例详情停留 30 秒并点【开始实践】；Issue 走 GitCode 接口"}')
             return
         if self.path.startswith("/star"):
             with JOB_CV:

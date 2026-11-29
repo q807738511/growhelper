@@ -38,7 +38,7 @@ docker compose up -d        # 直接拉取已发布镜像
 ### 方式二：docker pull + docker run
 
 ```bash
-docker pull q807738511/growhelper:0.1.1
+docker pull q807738511/growhelper:0.2.0
 
 mkdir -p ~/growhelper/data && cd ~/growhelper
 
@@ -49,7 +49,7 @@ docker run -d --name growhelper \
   -e VNC_PASS=changeme \
   -e TZ=Asia/Shanghai \
   -v "$PWD/data:/app/data" \
-  q807738511/growhelper:0.1.1
+  q807738511/growhelper:0.2.0
 ```
 
 镜像标签：`0.1.1` 固定版本，`latest` 跟随最新发布。
@@ -76,7 +76,7 @@ VNC 用的 websockify 只在容器内 `127.0.0.1:8898` 监听，外部一律经 
 
 路径 `/console`，米黄色静态页，每 15 秒自动刷新，无前端依赖。
 
-- 顶部：状态灯与账号 + 四个按钮（打开远程桌面 / 重新登录 / 补 Star 任务 / 立即跑一次）
+- 顶部：状态灯与账号 + 五个按钮（打开远程桌面 / 重新登录 / 补 Star 任务 / 补 AI 云原生 / 立即跑一次）
 - KPI：当前积分、今日完成 N/N、最后保活时间、数据时间
 - 12 行任务表（来源 / 任务 / 分值 / 周期 / 状态）+ 告警区 + 运行日志
 
@@ -93,7 +93,7 @@ POST /alert-test       # 发一条测试告警
 
 ## 覆盖任务
 
-共 12 项，分值取自站点任务定义（官方调整时会变）。
+共 14 项，分值取自站点任务定义（官方会不定期加任务，控制台按接口返回的清单动态显示）。
 
 | 来源 | 任务 | 分值 | 周期 |
 | --- | --- | --- | --- |
@@ -109,6 +109,8 @@ POST /alert-test       # 发一条测试告警
 | 鸿蒙实践中心 | 每日浏览一个案例 | 10 | 每日 |
 | 鸿蒙实践中心 | Star 案例代码仓 | 30 | 每日 |
 | 鸿蒙实践中心 | 云端实践（体验版） | 100 | 每周 |
+| 成长中心 | 体验 AI 云原生实践案例 | 30 | 每日 |
+| 成长中心 | 给 AI 云原生开发实践中心提 Issue | 60 | 每周 |
 
 发作品、给指定仓提 Issue 这类需要真实内容的项目，程序不代写，仍要人工做。
 
@@ -117,6 +119,8 @@ POST /alert-test       # 发一条测试告警
 - **体验 AI DevSpace**：记账点是任务页「前往 AI DevSpace 实践」按钮自带的埋点请求，进沙箱本身不记分、还白烧核时。程序只访问任务页并点一下按钮。
 - **Star 类任务**：只认「今天新增的 star」。对已经 Star 过的仓再点是空操作，所以每天挑一个没 Star 过的仓；候选仓用完时按「取消再 Star」处理。
 - **浏览案例**：前端校验页面可见性与心跳间隔，程序是真的把页面在前台打开 20–30 秒（`document.visibilityState === 'visible'`），不伪造心跳。
+- **体验 AI 云原生实践案例**：案例详情页要在前台停留满 30 秒，再点【开始实践】；按钮的埋点请求本身登记 `interaction_id` 与 `dwell_ms`，所以程序是真的打开页面、真的停留、真的点按钮，不伪造时长。
+- **给 AI 云原生开发实践中心提 Issue**：该站要求先绑定 GitCode（一次性 OAuth），未绑定时不提也不给分；绑定后每周提交一条 Issue，标题≥3 字、正文≥5 字即计入。
 - **云端实践**：强制走体验版（免费、秒级、不耗核时）。选不到体验版就硬失败并告警，**不会**悄悄切到按核时计费的持久化版。
 
 ## 配置
@@ -135,10 +139,13 @@ POST /alert-test       # 发一条测试告警
 | `SUMMARY_MIN` | `10` | 刷新任务摘要的间隔（分钟） |
 | `DO_DEVSPACE` / `DO_STAR` | `1` | 单项任务开关 |
 | `BOX_DEBUG` | `0` | 打开 `/eval` 与调试端点 |
+| `DO_AIDEV` | `1` | 是否做 AI 云原生实践中心的两项任务 |
+| `AIDEV_ISSUE_REPO` | `Lingxi-HandsOn/PracticeHub` | 提 Issue 的目标仓 |
 | `ALERT_KIND` | `json` | `onebot` / `wecom` / `feishu` / `serverchan` / `bark` / `ntfy` / `json` |
 | `ALERT_WEBHOOK` | 空 | webhook 地址（除 OneBot 外都走它） |
 | `ONEBOT_BASE` / `ONEBOT_TOKEN` / `ONEBOT_TARGET` / `ONEBOT_TYPE` | 空 | OneBot v11 HTTP 推送 |
-| `GITCODE_TOKEN` | 空 | GitCode 个人访问令牌（Star 任务需要） |
+| `GITCODE_TOKEN` | 空 | GitCode 个人访问令牌（Star / Issue 任务需要） |
+| `AI_ENABLED` / `AI_BASE` / `AI_MODEL` / `AI_KEY` | 空 | 可选 LLM 接入（OpenAI 兼容），一般直接在控制台配 |
 | `SCREEN` / `TZ` | `:99` / `Asia/Shanghai` | 虚拟显示器号 / 时区 |
 
 `GITCODE_TOKEN` 不建议写进 compose，落文件更安全：
@@ -176,6 +183,16 @@ Authorization: Bearer <token>
 2. 多数实现的 HTTP 服务**默认关闭**，要在配置里显式启用再重启。
 3. 机器人重启后要等它登录完成才开始监听（实测约 5 分钟）；验收别只看返回码，用 `get_group_msg_history` 一类接口回读确认消息真的发出去了。
 
+## AI 接入（可选）
+
+控制台第三张卡片是「AI 接入」，四个字段：接口地址、模型、API Key、是否启用。
+
+- 只接受 **OpenAI 兼容**的 `/chat/completions`（官方、各类中转、本地 vLLM / Ollama 网关都行）；地址填到 `/v1` 即可，程序自己补 `/chat/completions`。
+- 保存后写 `data/ai_config.json`（权限 600），**控制台保存的值优先于环境变量**；API Key 留空表示不修改已保存的 Key。
+- 「测试连接」会发一条极短的请求，结果与时间会显示在卡片上。
+- 它**只影响 Issue 文案**：启用时把关联案例的标题与简介发给模型，让它写一条具体的改进建议；不启用或调用失败就用内置模板。
+- 两项任务的判定（停留 30 秒 / 标题正文长度）与 AI 无关，接不接都能完成；接 AI 只是让 Issue 内容不至于太空泛。
+
 ## 稳定性设计
 
 - **会话落盘**：登录成功与每次保活后把 cookie 写入 `data/cookies.json`，重启免登录；快照里 huaweicloud 域名的 cookie 少于 10 个时跳过不写，防止坏快照覆盖好快照。
@@ -204,6 +221,9 @@ data/                      运行期数据（cookie / 报告 / 告警 / 日任�
 
 **Star 任务一直未完成**
 检查 `GITCODE_TOKEN` 是否有效（`GET https://api.gitcode.com/api/v5/repos/{owner}/{repo}` 返回 200）。另外 GitCode 的仓库路径里不能把 `/` 做 URL 编码，编码了会 404。
+
+**「体验 AI 云原生实践案例」「给 AI 云原生开发实践中心提 Issue」一直未完成**
+先看日志有没有 `GitCode 还没绑定到 AI 云原生实践中心`：该站要求一次性 OAuth 绑定，没有绑定则 Issue 提了也不发分。打开远程桌面 → 实践中心首页 → 点「绑定 GitCode」授权一次即可。案例那项若提示「没有找到带【开始实践】的案例」，说明当期没有实操案例，隔天会自动换一个。
 
 **云端实践报「选不到体验版」**
 体验版名额与时间窗有限，程序按要求硬失败并告警。过一段时间再跑，或在控制台点「立即跑一次」。
