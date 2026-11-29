@@ -52,7 +52,7 @@ docker run -d --name growhelper \
   q807738511/growhelper:0.2.0
 ```
 
-镜像标签：`0.1.1` 固定版本，`latest` 跟随最新发布。
+镜像标签：`0.2.0` 固定版本，`latest` 跟随最新发布。
 
 ## 首次登录（必读流程）
 
@@ -243,6 +243,6 @@ data/                      运行期数据（cookie / 报告 / 告警 / 日任�
 
 ## 版本与变更
 
-当前版本 `0.1.1`。每个版本改了什么、修的问题是什么原因，见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 `0.2.0`。每个版本改了什么、修的问题是什么原因，见 [CHANGELOG.md](CHANGELOG.md)。
 
 镜像：[`q807738511/growhelper`](https://hub.docker.com/r/q807738511/growhelper) · 源码：[Gitea](https://git.enged.top/enged/growhelper) · 许可证：[MIT](LICENSE)
