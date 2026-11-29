@@ -38,7 +38,7 @@ docker compose up -d        # 直接拉取已发布镜像
 ### 方式二：docker pull + docker run
 
 ```bash
-docker pull q807738511/growhelper:0.2.0
+docker pull q807738511/growhelper:0.2.1
 
 mkdir -p ~/growhelper/data && cd ~/growhelper
 
@@ -49,10 +49,10 @@ docker run -d --name growhelper \
   -e VNC_PASS=changeme \
   -e TZ=Asia/Shanghai \
   -v "$PWD/data:/app/data" \
-  q807738511/growhelper:0.2.0
+  q807738511/growhelper:0.2.1
 ```
 
-镜像标签：`0.2.0` 固定版本，`latest` 跟随最新发布。
+镜像标签：`0.2.1` 固定版本，`latest` 跟随最新发布。
 
 ## 首次登录（必读流程）
 
@@ -243,6 +243,6 @@ data/                      运行期数据（cookie / 报告 / 告警 / 日任�
 
 ## 版本与变更
 
-当前版本 `0.2.0`。每个版本改了什么、修的问题是什么原因，见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 `0.2.1`。每个版本改了什么、修的问题是什么原因，见 [CHANGELOG.md](CHANGELOG.md)。
 
 镜像：[`q807738511/growhelper`](https://hub.docker.com/r/q807738511/growhelper) · 源码：[Gitea](https://git.enged.top/enged/growhelper) · 许可证：[MIT](LICENSE)

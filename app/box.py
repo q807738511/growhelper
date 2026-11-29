@@ -36,7 +36,7 @@ PRACTICE_PAGE = HARMONY + "cloud/version-select"
 HANDS_ON = "https://hands-on-agent.developer.huaweicloud.com/#tasks"
 BASE = "https://grow-dataset.developer.huaweicloud.com/api/v1/hdgrowservice"
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 PORT = int(os.getenv("BOX_PORT", "8799"))
 VNC_PORT = os.getenv("VNC_PORT", "8898")
 # noVNC/websockify 只在容器内监听（host 网络下绑 127.0.0.1 = 仅本机可达），对外统一走 BOX_PORT
@@ -1186,18 +1186,35 @@ def _aidev_binding(page, token):
 
 
 def gitcode_logged_in():
-    """gitcode.com 首页匿名也能看，所以用 /api/v5/user 判网页登录态（200 = 已登录）。"""
+    """判 gitcode.com 网页登录态。
+    ★不能用 /api/v5/user 判：该接口不认网页 cookie，匿名访问也回 403
+      （body {"error_code":403,"error_code_name":"FORBIDDEN","error_message":"no scopes:read_user"}），
+      带 PRIVATE-TOKEN / OAuth Bearer 才 200。前面按 403 判「未登录」属于误判。
+    改为：读浏览器上下文里登录后才会有的 HttpOnly 会话 cookie GITCODE_ACCESS_TOKEN
+      （+ 非 HttpOnly 的 GitCodeUserName），再看首页 DOM 上有没有这个用户名。
+    """
     page = _CTX.new_page()
     try:
         page.goto("https://gitcode.com/", wait_until="domcontentloaded", timeout=45000)
-        r = page.evaluate("""async () => {
-            try {
-                const r = await fetch('/api/v5/user', {credentials: 'include',
-                    headers: {'Accept': 'application/json'}});
-                return {status: r.status, text: (await r.text()).slice(0, 160)};
-            } catch (e) { return {status: 0, text: String(e)}; }
-        }""")
-        return (r.get("status") == 200), "api/v5/user HTTP %s" % r.get("status")
+        jars = {}
+        for c in _CTX.cookies("https://gitcode.com"):
+            jars[c["name"]] = c
+        tok = jars.get("GITCODE_ACCESS_TOKEN")
+        if not tok:
+            return False, "无 GITCODE_ACCESS_TOKEN cookie（网页未登录）"
+        exp = tok.get("expires") or -1
+        if exp > 0 and exp < time.time():
+            return False, "GITCODE_ACCESS_TOKEN 已过期"
+        user = (jars.get("GitCodeUserName") or {}).get("value") or ""
+        if user:
+            try:
+                body = (page.inner_text("body") or "")[:30000]
+            except Exception:
+                body = ""
+            if user in body:
+                return True, "网页已登录 %s" % user
+            return True, "会话 cookie 在（%s），首页未渲染用户名，按已登录继续" % user
+        return True, "会话 cookie 在，按已登录继续"
     except Exception as e:
         return False, str(e)[:100]
     finally:
