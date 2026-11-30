@@ -259,7 +259,7 @@ def pump_jobs():
         if job.get("kind") == "relogin":
             BUSY = True
             try:
-                ok = auto_relogin()
+                ok = auto_relogin(force=bool(job.get("force")))
                 out = {"ok": bool(ok), "state": STATE.get("state"), "points": STATE.get("points")}
             except Exception as e:
                 out = {"ok": False, "error": str(e)[:200]}
@@ -524,7 +524,7 @@ def _auth_input(page, selectors):
     return None
 
 
-def auto_relogin():
+def auto_relogin(force=False):
     """掉登录时用浏览器里已保存的账号密码自动填并提交（密码永远不由我输入，来自 Chrome 密码库）。
 
     三条硬约束（都是踩过的坑）：
@@ -534,7 +534,11 @@ def auto_relogin():
     """
     log("尝试自动重新登录（依赖浏览器已保存的账号密码自动填充）")
     # 先复核一次：很多「掉登录」是瞬时误报，会话其实没死，那就不要折腾登录页
+    if force:
+        log("force 模式：跳过「会话仍有效」复核，直接走登录页")
     try:
+        if force:
+            raise AuthExpired("force")
         info = probe_alive(tries=1)
         STATE.update(state="live", user=info.get("domain_name"), points=info.get("total_points"))
         log("重登前复核：会话仍有效（%s / %s 分），跳过重登" % (STATE["user"], STATE["points"]))
@@ -621,7 +625,9 @@ def auto_relogin():
         idle(2)
         info = grow_info()
         STATE.update(state="live", user=info.get("domain_name"), points=info.get("total_points"))
+        refresh_cookies()
         dump_cookies(_CTX)
+        LAST_COOKIE["t"] = time.time()
         log("✅ 自动重新登录成功：%s / %s 分" % (STATE["user"], STATE["points"]))
         ok = True
     except AuthExpired:
@@ -2041,6 +2047,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send('{"queued":true,"note":"Star 会真点一次任务按钮对应的仓库"}')
             return
         if self.path.startswith("/relogin"):
+            if "force=1" in self.path and os.getenv("BOX_DEBUG", "0") == "1":
+                with JOB_CV:
+                    JOBS.append({"kind": "relogin", "force": True, "result": None, "done": False})
+                    JOB_CV.notify_all()
+                self._send('{"queued":true,"force":true}')
+                return
             with JOB_CV:
                 JOBS.append({"kind": "relogin", "result": None, "done": False})
                 JOB_CV.notify_all()
