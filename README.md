@@ -137,7 +137,7 @@ POST /alert-test       # 发一条测试告警
 | `RUN_AT` | `00:10` | 每日任务启动时间 |
 | `PRACTICE_WAIT_MIN` | `10` | 云端实践等结果的超时（分钟） |
 | `SUMMARY_MIN` | `10` | 刷新任务摘要的间隔（分钟） |
-| `COOKIE_REFRESH_MIN` | `30` | cookie 滑动续期间隔（分钟），到点把华为/GitCode cookie 的有效期推到 30 天后 |
+| `COOKIE_REFRESH_MIN` | `10` | cookie 滑动续期间隔（分钟），到点把华为/GitCode cookie 的有效期推到 30 天后；下限受 `KEEPALIVE_MIN` 约束 |
 | `DO_DEVSPACE` / `DO_STAR` | `1` | 单项任务开关 |
 | `BOX_DEBUG` | `0` | 打开 `/eval` 与调试端点 |
 | `DO_AIDEV` | `1` | 是否做 AI 云原生实践中心的两项任务 |

@@ -8,6 +8,7 @@
   这样 flow 状态能跨 grow / harmonybp / devstation / *.workspace 传递。
 """
 import http.client
+import base64
 import json
 import os
 import re
@@ -36,7 +37,7 @@ PRACTICE_PAGE = HARMONY + "cloud/version-select"
 HANDS_ON = "https://hands-on-agent.developer.huaweicloud.com/#tasks"
 BASE = "https://grow-dataset.developer.huaweicloud.com/api/v1/hdgrowservice"
 
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 PORT = int(os.getenv("BOX_PORT", "8799"))
 VNC_PORT = os.getenv("VNC_PORT", "8898")
 # noVNC/websockify 只在容器内监听（host 网络下绑 127.0.0.1 = 仅本机可达），对外统一走 BOX_PORT
@@ -57,7 +58,7 @@ ONEBOT_TARGET = os.getenv("ONEBOT_TARGET", "").strip()
 ONEBOT_TYPE = os.getenv("ONEBOT_TYPE", "private").strip().lower()   # private | group
 GITCODE_TOKEN = os.getenv("GITCODE_TOKEN", "").strip()
 SUMMARY_MIN = int(os.getenv("SUMMARY_MIN", "10"))
-COOKIE_REFRESH_MIN = int(os.getenv("COOKIE_REFRESH_MIN", "30"))
+COOKIE_REFRESH_MIN = int(os.getenv("COOKIE_REFRESH_MIN", "10"))
 
 # AI 云原生开发实践中心（知行实操实验室，SPA）
 AIDEV = os.getenv("AIDEV_URL", "https://aidevbp.developer.huaweicloud.com").rstrip("/")
@@ -79,6 +80,7 @@ BUSY = False
 LOGIN_TRY = {"last": 0.0}
 LAST_SUMMARY = {"t": 0.0}
 LAST_COOKIE = {"t": 0.0}
+LAST_CK = {"n": None, "missing": []}
 WATCH = {"beat": time.time()}
 
 
@@ -513,14 +515,31 @@ def _auth_click(page, texts, timeout=3000):
     return ""
 
 
-def _auth_input(page, selectors):
+def _auth_input(page, selectors, want="any"):
+    """取第一个**可见**的匹配元素。
+
+    坑（0.2.4 实测）：登录页同时存在隐藏的旧表单（`input[name=username]`、
+    `input[name=hidePass]`）和真正渲染的表单（`input[name=userAccount]`）。原来用
+    `.first` 会挑到隐藏那个，click 一直超时、`input_value` 永远是空，于是每次重登都
+    被判成「密码库没填充」——密码库其实好着。"""
     for sel in selectors:
         try:
-            loc = page.locator(sel).first
-            if loc.count():
-                return loc
+            loc = page.locator(sel)
+            n = min(loc.count(), 8)
         except Exception:
             continue
+        for i in range(n):
+            el = loc.nth(i)
+            try:
+                if not el.is_visible():
+                    continue
+                if want == "text":
+                    t = (el.get_attribute("type") or "text").lower()
+                    if t in ("password", "hidden", "checkbox", "radio", "submit", "button"):
+                        continue
+                return el
+            except Exception:
+                continue
     return None
 
 
@@ -575,7 +594,8 @@ def auto_relogin(force=False):
             if tab:
                 log("登录页切到「%s」" % tab)
                 idle(2)
-            u = _auth_input(tmp, ['input#hwidInput', 'input[name="username"]', 'input[type=text]'])
+            u = _auth_input(tmp, ['input[name="userAccount"]', 'input#hwidInput',
+                                  'input[name="username"]', 'input[type=text]'], want="text")
             pwd = _auth_input(tmp, ['input[type=password]'])
             if u is None or pwd is None:
                 if left_auth(tmp):
@@ -584,11 +604,16 @@ def auto_relogin(force=False):
                     log("登录页结构不认识（user=%s pwd=%s）：%s"
                         % (bool(u), bool(pwd), (safe_url(tmp) or "")[:80]))
             else:
+                # 用 focus 而不是 click：页面有浮层，click 会 hit-test 超时；focus 一样能
+                # 触发 Chromium 的密码库填值（0.2.4 实测：focus 账号框后自动填进 11 位手机号）。
                 for loc in (u, pwd):
                     try:
-                        loc.click(timeout=5000)
+                        loc.focus(timeout=5000)
                     except Exception:
-                        pass
+                        try:
+                            loc.click(timeout=3000)
+                        except Exception:
+                            pass
                 ulen = plen = 0
                 for _ in range(25):
                     if time.time() > deadline or left_auth(tmp):
@@ -604,6 +629,35 @@ def auto_relogin(force=False):
                     if ulen > 0 and plen > 0:
                         break
                     idle(1)
+                if not (ulen > 0 and plen > 0):
+                    # 有些版本不会自动填，只在聚焦后弹出「已保存的账号」下拉；
+                    # 用键盘选中它 —— 密码仍由 Chrome 密码库写入，不是我输入。
+                    # 注意：Chromium 只在「账号框为空 + 弹出下拉」时认 ↓/Enter，
+                    # 账号已预填时按 Enter 会把空密码表单直接提交掉，所以先确认下拉存在
+                    # （账号有值就别按键盘了，交给人工）。
+                    try:
+                        pre_u = len(u.input_value(timeout=1500) or "")
+                    except Exception:
+                        pre_u = 0
+                    for _ in range(2 if pre_u == 0 else 0):
+                        if time.time() > deadline or left_auth(tmp):
+                            break
+                        try:
+                            u.click(timeout=4000)
+                            tmp.keyboard.press("ArrowDown")
+                            idle(1)
+                            tmp.keyboard.press("Enter")
+                        except Exception:
+                            pass
+                        idle(2)
+                        try:
+                            ulen = len(u.input_value(timeout=2000) or "")
+                            plen = len(pwd.input_value(timeout=2000) or "")
+                        except Exception:
+                            pass
+                        if ulen > 0 and plen > 0:
+                            log("已用键盘选中密码库条目：账号密码已填充")
+                            break
                 log("登录页自动填充：账号长度=%s 密码长度=%s" % (ulen, plen))
                 if ulen > 0 and plen > 0:
                     btn = _auth_input(tmp, ["button:has-text('登录')", "a:has-text('登录')", "button[type=submit]"])
@@ -615,7 +669,7 @@ def auto_relogin(force=False):
                             log("点击登录失败：%s" % str(e)[:90])
                     idle(3)
                 else:
-                    log("密码库没自动填充（Chrome 在容器里读不到已存密码）；若 SSO 也失效就只能人工登录")
+                    log("密码库没填上（账号长度=%s 密码长度=%s）；Chromium 不会自动填密码，需在 noVNC 里手动点一次已保存条目" % (ulen, plen))
 
         for _ in range(30):
             if time.time() > deadline:
@@ -656,6 +710,53 @@ def auto_relogin(force=False):
             except Exception:
                 pass
     return ok
+
+
+def sso_cip():
+    """SSOJTC 是 JWT，里面的 cip 就是签发时的客户端 IP —— 服务端按它判定「同一客户端」。"""
+    try:
+        for c in _CTX.cookies():
+            if c.get("name") == "SSOJTC":
+                seg = (c.get("value") or "").split(".")
+                if len(seg) < 2:
+                    return ""
+                pad = seg[1] + "=" * (-len(seg[1]) % 4)
+                d = json.loads(base64.urlsafe_b64decode(pad.encode()))
+                return str(d.get("cip") or "")[:40]
+    except Exception:
+        pass
+    return ""
+
+
+def egress_ip():
+    for url in ("https://api.ipify.org", "https://ifconfig.me/ip"):
+        try:
+            ip = urllib.request.urlopen(url, timeout=4).read(64).decode().strip()
+            if ip:
+                return ip[:40]
+        except Exception:
+            continue
+    return ""
+
+
+def cookie_watch():
+    """cookie 罐门诊：数量或关键条目变了就记一笔 —— 掉登录时能对着日志判断是「到点消失」还是「被踢」。"""
+    try:
+        cks = _CTX.cookies()
+        hw = [c for c in cks if "huaweicloud" in (c.get("domain") or "")]
+        names = {c.get("name") for c in hw}
+        missing = [k for k in ("SSOJTC", "SSOTGC", "hmp_sid", "vk") if k not in names]
+        n = len(hw)
+        prev = LAST_CK.get("n")
+        if prev is None:
+            LAST_CK.update(n=n, missing=missing)
+            return
+        if n != prev or missing != LAST_CK.get("missing"):
+            log("cookie 罐变化：huaweicloud %d → %d，缺关键项 %s"
+                % (prev, n, (",".join(missing) if missing else "无")))
+        LAST_CK.update(n=n, missing=missing)
+    except Exception:
+        pass
 
 
 def dump_cookies(ctx):
@@ -1738,6 +1839,7 @@ def keepalive():
         LAST_COOKIE["t"] = time.time()
         if n:
             log("cookie 滑动续期：%d 个（expires → +30 天）" % n)
+    cookie_watch()
     dump_cookies(_CTX)
     delta = ""
     if changed and isinstance(pts, int) and isinstance(old, int):
@@ -2141,6 +2243,10 @@ def wait_login():
             if STATE["state"] != "need_login":
                 STATE["state"] = "need_login"
                 log("探活未登录（%s）→ 进入自愈流程" % str(e)[:90])
+                _c, _e = sso_cip(), egress_ip()
+                log("掉登录取证：SSO 绑定 IP=%s，当前出口 IP=%s%s"
+                    % (_c or "?", _e or "?",
+                       "（IP 变了 → 服务端会当成第二客户端）" if _c and _e and _c != _e else ""))
             tried = False
             if time.time() - LOGIN_TRY["last"] > 1200:
                 LOGIN_TRY["last"] = time.time()
@@ -2183,6 +2289,10 @@ def main():
             viewport=None,
             ignore_default_args=["--enable-automation"],
             args=["--start-maximized", "--no-first-run", "--no-default-browser-check",
+                  # 容器里没有 gnome-keyring/kwallet，Chromium 的 auto 模式会去连 DBus、
+                  # 然后认定「密码库不可用」，已保存的密码就永远填不出来。固定 basic
+                  # 才用固定 key 解密（实测 Login Data 那条记录能解出明文）。
+                  "--password-store=basic",
                   "--disable-blink-features=AutomationControlled", "--lang=zh-CN"],
         )
         _CTX = ctx
