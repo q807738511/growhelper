@@ -36,7 +36,7 @@ PRACTICE_PAGE = HARMONY + "cloud/version-select"
 HANDS_ON = "https://hands-on-agent.developer.huaweicloud.com/#tasks"
 BASE = "https://grow-dataset.developer.huaweicloud.com/api/v1/hdgrowservice"
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 PORT = int(os.getenv("BOX_PORT", "8799"))
 VNC_PORT = os.getenv("VNC_PORT", "8898")
 # noVNC/websockify 只在容器内监听（host 网络下绑 127.0.0.1 = 仅本机可达），对外统一走 BOX_PORT
@@ -57,6 +57,7 @@ ONEBOT_TARGET = os.getenv("ONEBOT_TARGET", "").strip()
 ONEBOT_TYPE = os.getenv("ONEBOT_TYPE", "private").strip().lower()   # private | group
 GITCODE_TOKEN = os.getenv("GITCODE_TOKEN", "").strip()
 SUMMARY_MIN = int(os.getenv("SUMMARY_MIN", "10"))
+COOKIE_REFRESH_MIN = int(os.getenv("COOKIE_REFRESH_MIN", "30"))
 
 # AI 云原生开发实践中心（知行实操实验室，SPA）
 AIDEV = os.getenv("AIDEV_URL", "https://aidevbp.developer.huaweicloud.com").rstrip("/")
@@ -77,6 +78,7 @@ JOB_CV = threading.Condition()
 BUSY = False
 LOGIN_TRY = {"last": 0.0}
 LAST_SUMMARY = {"t": 0.0}
+LAST_COOKIE = {"t": 0.0}
 WATCH = {"beat": time.time()}
 
 
@@ -649,6 +651,30 @@ def dump_cookies(ctx):
         return len(hw)
     except Exception as e:
         log("cookie 落盘失败：%s" % e)
+        return 0
+
+
+def refresh_cookies(extend_days=30):
+    """滑动续期：把当前 cookie 罐里各条的原值重写一遍，expires 推到 30 天后。
+
+    为什么需要：浏览器里的 cookie 会按自己的 expires 到点消失（实测 11-29 12:26
+    一次到点后 API 立刻回 401 code 10001），而服务端会话本身没死 —— 同一批 cookie
+    在重启时重新注入就又活了。所以续期不能只在启动时做一次。
+    只延长有效期，不改值，也不伪造服务端会话。
+    """
+    try:
+        cks = [c for c in _CTX.cookies()
+               if "huaweicloud" in (c.get("domain") or "") or "gitcode" in (c.get("domain") or "")]
+        if not cks:
+            return 0
+        for c in cks:
+            if c.get("sameSite") not in ("Strict", "Lax", "None"):
+                c.pop("sameSite", None)
+            c["expires"] = time.time() + extend_days * 86400
+        _CTX.add_cookies(cks)
+        return len(cks)
+    except Exception as e:
+        log("cookie 续期失败：%s" % str(e)[:90])
         return 0
 
 
@@ -1688,6 +1714,11 @@ def keepalive():
     changed = pts != old
     STATE.update(points=pts, user=info.get("domain_name"), state="live",
                  last=time.strftime("%Y-%m-%d %H:%M:%S"))
+    if time.time() - LAST_COOKIE["t"] >= COOKIE_REFRESH_MIN * 60:
+        n = refresh_cookies()
+        LAST_COOKIE["t"] = time.time()
+        if n:
+            log("cookie 滑动续期：%d 个（expires → +30 天）" % n)
     dump_cookies(_CTX)
     delta = ""
     if changed and isinstance(pts, int) and isinstance(old, int):

@@ -38,7 +38,7 @@ docker compose up -d        # 直接拉取已发布镜像
 ### 方式二：docker pull + docker run
 
 ```bash
-docker pull q807738511/growhelper:0.2.2
+docker pull q807738511/growhelper:0.2.3
 
 mkdir -p ~/growhelper/data && cd ~/growhelper
 
@@ -49,10 +49,10 @@ docker run -d --name growhelper \
   -e VNC_PASS=changeme \
   -e TZ=Asia/Shanghai \
   -v "$PWD/data:/app/data" \
-  q807738511/growhelper:0.2.2
+  q807738511/growhelper:0.2.3
 ```
 
-镜像标签：`0.2.2` 固定版本，`latest` 跟随最新发布。
+镜像标签：`0.2.3` 固定版本，`latest` 跟随最新发布。
 
 ## 首次登录（必读流程）
 
@@ -137,6 +137,7 @@ POST /alert-test       # 发一条测试告警
 | `RUN_AT` | `00:10` | 每日任务启动时间 |
 | `PRACTICE_WAIT_MIN` | `10` | 云端实践等结果的超时（分钟） |
 | `SUMMARY_MIN` | `10` | 刷新任务摘要的间隔（分钟） |
+| `COOKIE_REFRESH_MIN` | `30` | cookie 滑动续期间隔（分钟），到点把华为/GitCode cookie 的有效期推到 30 天后 |
 | `DO_DEVSPACE` / `DO_STAR` | `1` | 单项任务开关 |
 | `BOX_DEBUG` | `0` | 打开 `/eval` 与调试端点 |
 | `DO_AIDEV` | `1` | 是否做 AI 云原生实践中心的两项任务 |
@@ -243,6 +244,6 @@ data/                      运行期数据（cookie / 报告 / 告警 / 日任�
 
 ## 版本与变更
 
-当前版本 `0.2.2`。每个版本改了什么、修的问题是什么原因，见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 `0.2.3`。每个版本改了什么、修的问题是什么原因，见 [CHANGELOG.md](CHANGELOG.md)。
 
 镜像：[`q807738511/growhelper`](https://hub.docker.com/r/q807738511/growhelper) · 源码：[Gitea](https://git.enged.top/enged/growhelper) · 许可证：[MIT](LICENSE)
