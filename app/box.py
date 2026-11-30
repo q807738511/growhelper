@@ -578,7 +578,11 @@ def auto_relogin(force=False):
             u = _auth_input(tmp, ['input#hwidInput', 'input[name="username"]', 'input[type=text]'])
             pwd = _auth_input(tmp, ['input[type=password]'])
             if u is None or pwd is None:
-                log("登录页结构不认识（user=%s pwd=%s）：%s" % (bool(u), bool(pwd), (safe_url(tmp) or "")[:80]))
+                if left_auth(tmp):
+                    log("SSO 直通，页面已回跳（无需密码）：%s" % (tmp.url or "")[:80])
+                else:
+                    log("登录页结构不认识（user=%s pwd=%s）：%s"
+                        % (bool(u), bool(pwd), (safe_url(tmp) or "")[:80]))
             else:
                 for loc in (u, pwd):
                     try:
