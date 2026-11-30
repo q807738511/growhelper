@@ -530,7 +530,8 @@ def auto_relogin(force=False):
     三条硬约束（都是踩过的坑）：
       1. 全程 locator，不用 page.evaluate —— evaluate 在导航中没有超时，会把主循环挂死；
       2. 硬预算 180 秒，每个等待循环先看 deadline；
-      3. 密码库没自动填充就停下、等人工，绝不自己输入密码。
+      3. SSO 还活着就靠 ticket 回跳（最常见），只有 SSO 也失效才用密码库；
+         密码库没填充就停下等人工，绝不自己输入密码。
     """
     log("尝试自动重新登录（依赖浏览器已保存的账号密码自动填充）")
     # 先复核一次：很多「掉登录」是瞬时误报，会话其实没死，那就不要折腾登录页
@@ -557,62 +558,66 @@ def auto_relogin(force=False):
         tmp = _CTX.new_page()
         tmp.set_default_timeout(8000)
         tmp.goto(AUTH_URL, wait_until="domcontentloaded", timeout=25000)
-        idle(2)
-        tab = _auth_click(tmp, ["账号密码登录", "密码登录", "账号登录", "密码"])
-        if tab:
-            log("登录页切到「%s」" % tab)
-            idle(2)
+        def left_auth(pg):
+            u = pg.url or ""
+            return ("auth.huaweicloud.com" not in u) or ("ticket=" in u)
 
-        u = _auth_input(tmp, ['input#hwidInput', 'input[name="username"]', 'input[type=text]'])
-        pwd = _auth_input(tmp, ['input[type=password]'])
-        if u is None or pwd is None:
-            log("登录页结构不认识（user=%s pwd=%s），交人工：%s"
-                % (bool(u), bool(pwd), safe_url(tmp)[:80]))
-            return False
-        for loc in (u, pwd):
-            try:
-                loc.click(timeout=5000)
-            except Exception:
-                pass
-
-        ulen = plen = 0
-        for _ in range(25):
-            if time.time() > deadline:
-                break
-            try:
-                ulen = len(u.input_value(timeout=2000) or "")
-            except Exception:
-                ulen = -1
-            try:
-                plen = len(pwd.input_value(timeout=2000) or "")
-            except Exception:
-                plen = -1
-            if ulen > 0 and plen > 0:
+        # 情况 A：SSO 会话还活着 —— 打开登录页会被直接换 ticket 回跳，根本不需要密码。
+        # 实测 08:42:22 grow?ticket=ST-… 就是这条路径，所以不能只看“密码库有没有填充”。
+        for _ in range(12):
+            if left_auth(tmp):
                 break
             idle(1)
-        log("登录页自动填充：账号长度=%s 密码长度=%s" % (ulen, plen))
-        if not (ulen > 0 and plen > 0):
-            log("浏览器没自动填充（密码库为空或需要授权）→ 不等了，交人工登录")
-            notify("login",
-                   "登录态掉了，且浏览器密码库没自动填充。打开 %s/console →「打开远程桌面」手动登录一次；"
-                   "顺手在 Chrome 里勾「保存密码」，之后就能自动重登" % PUBLIC_URL,
-                   once_key="need-login")
-            return False
+        log("登录页：%s" % (safe_url(tmp) or "")[:90])
 
-        btn = _auth_input(tmp, ["button:has-text('登录')", "a:has-text('登录')", "button[type=submit]"])
-        if btn is not None:
-            try:
-                btn.click(timeout=6000)
-                log("已点击登录按钮")
-            except Exception as e:
-                log("点击登录失败：%s" % str(e)[:90])
-        idle(3)
+        if not left_auth(tmp):
+            tab = _auth_click(tmp, ["账号密码登录", "密码登录", "账号登录", "密码"])
+            if tab:
+                log("登录页切到「%s」" % tab)
+                idle(2)
+            u = _auth_input(tmp, ['input#hwidInput', 'input[name="username"]', 'input[type=text]'])
+            pwd = _auth_input(tmp, ['input[type=password]'])
+            if u is None or pwd is None:
+                log("登录页结构不认识（user=%s pwd=%s）：%s" % (bool(u), bool(pwd), (safe_url(tmp) or "")[:80]))
+            else:
+                for loc in (u, pwd):
+                    try:
+                        loc.click(timeout=5000)
+                    except Exception:
+                        pass
+                ulen = plen = 0
+                for _ in range(25):
+                    if time.time() > deadline or left_auth(tmp):
+                        break
+                    try:
+                        ulen = len(u.input_value(timeout=2000) or "")
+                    except Exception:
+                        ulen = -1
+                    try:
+                        plen = len(pwd.input_value(timeout=2000) or "")
+                    except Exception:
+                        plen = -1
+                    if ulen > 0 and plen > 0:
+                        break
+                    idle(1)
+                log("登录页自动填充：账号长度=%s 密码长度=%s" % (ulen, plen))
+                if ulen > 0 and plen > 0:
+                    btn = _auth_input(tmp, ["button:has-text('登录')", "a:has-text('登录')", "button[type=submit]"])
+                    if btn is not None:
+                        try:
+                            btn.click(timeout=6000)
+                            log("已点击登录按钮")
+                        except Exception as e:
+                            log("点击登录失败：%s" % str(e)[:90])
+                    idle(3)
+                else:
+                    log("密码库没自动填充（Chrome 在容器里读不到已存密码）；若 SSO 也失效就只能人工登录")
 
         for _ in range(30):
             if time.time() > deadline:
                 log("自动重登超时（180 秒），放弃这一轮")
                 break
-            if "auth.huaweicloud.com" not in (tmp.url or ""):
+            if left_auth(tmp):
                 log("已离开登录页：%s" % (tmp.url or "")[:80])
                 break
             hit = _auth_click(tmp, ["不保护", "暂不", "跳过", "稍后", "以后再说", "不启用"], timeout=2000)
@@ -632,6 +637,10 @@ def auto_relogin(force=False):
         ok = True
     except AuthExpired:
         log("自动登录后仍然 401 —— 需要短信/扫码/人工验证，请在 noVNC 里手动登录")
+        notify("login",
+               "自动重登没成功（SSO 已失效且浏览器密码库没填充）。打开 %s/console →「打开远程桌面」手动登录一次，"
+               "顺手勾「保存密码」，之后才能自动重登" % PUBLIC_URL,
+               once_key="need-login")
     except BrowserDead:
         raise
     except Exception as e:
