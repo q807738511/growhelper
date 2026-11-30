@@ -36,7 +36,7 @@ PRACTICE_PAGE = HARMONY + "cloud/version-select"
 HANDS_ON = "https://hands-on-agent.developer.huaweicloud.com/#tasks"
 BASE = "https://grow-dataset.developer.huaweicloud.com/api/v1/hdgrowservice"
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 PORT = int(os.getenv("BOX_PORT", "8799"))
 VNC_PORT = os.getenv("VNC_PORT", "8898")
 # noVNC/websockify 只在容器内监听（host 网络下绑 127.0.0.1 = 仅本机可达），对外统一走 BOX_PORT
@@ -76,6 +76,7 @@ JOBS = []
 JOB_CV = threading.Condition()
 BUSY = False
 LOGIN_TRY = {"last": 0.0}
+LAST_SUMMARY = {"t": 0.0}
 WATCH = {"beat": time.time()}
 
 
@@ -495,8 +496,40 @@ SECONDARY_JS = """() => {
 }"""
 
 
+def _auth_click(page, texts, timeout=3000):
+    """按文字点一个可见元素。全程走 locator（带超时），不用 page.evaluate ——
+    页面在导航中时 evaluate 没有超时，会把主循环永久挂住
+    （2026-11-29 13:04 那次自动重登卡了 33 分钟就是这么来的）。"""
+    for t in texts:
+        try:
+            loc = page.get_by_text(t, exact=False).first
+            if loc.count() and loc.is_visible():
+                loc.click(timeout=timeout)
+                return t
+        except Exception:
+            continue
+    return ""
+
+
+def _auth_input(page, selectors):
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if loc.count():
+                return loc
+        except Exception:
+            continue
+    return None
+
+
 def auto_relogin():
-    """掉登录时用浏览器里已保存的账号密码自动填并提交（密码永远不由我输入，来自 Chrome 密码库）。"""
+    """掉登录时用浏览器里已保存的账号密码自动填并提交（密码永远不由我输入，来自 Chrome 密码库）。
+
+    三条硬约束（都是踩过的坑）：
+      1. 全程 locator，不用 page.evaluate —— evaluate 在导航中没有超时，会把主循环挂死；
+      2. 硬预算 180 秒，每个等待循环先看 deadline；
+      3. 密码库没自动填充就停下、等人工，绝不自己输入密码。
+    """
     log("尝试自动重新登录（依赖浏览器已保存的账号密码自动填充）")
     # 先复核一次：很多「掉登录」是瞬时误报，会话其实没死，那就不要折腾登录页
     try:
@@ -510,101 +543,98 @@ def auto_relogin():
         pass
     except Exception as e:
         log("重登前复核异常（继续尝试重登）：%s" % str(e)[:90])
-    deadline = time.time() + 150          # 整体预算，避免卡在一次登录上十分钟
+
+    deadline = time.time() + 180
     tmp = None
-    try:
-        tmp = _CTX.new_page()
-        tmp.set_default_timeout(15000)
-        tmp.goto(AUTH_URL, wait_until="domcontentloaded", timeout=30000)
-    except Exception as e:
-        log("打不开登录页：%s" % str(e)[:110])
-        return False
     ok = False
     try:
-        st = {}
-        clicked = False
-        for i in range(15):
-            if time.time() > deadline:
-                log("自动重登超时（150 秒），放弃这一轮")
-                break
-            idle(2000)
-            try:
-                st = tmp.evaluate(LOGIN_PROBE_JS)
-            except Exception as e:
-                log("读登录页失败：%s" % e)
-                break
-            # 华为登录后可能弹「是否保护账号」二次验证：按用户交代一律选不保护，直接进
-            try:
-                hit = tmp.evaluate(SECONDARY_JS)
-                if hit:
-                    log("二次验证提示 → 点了「%s」" % hit)
-                    idle(2)
-                    st = tmp.evaluate(LOGIN_PROBE_JS)
-            except Exception:
-                pass
-            if "auth.huaweicloud.com" not in (st.get("url") or ""):
-                log("已离开登录页：%s" % (st.get("url") or "")[:80])
-                break
-            if i == 1:
-                log("登录页：user=%s pwd=%s 账号值=%s 密码长度=%s 按钮=%s" % (
-                    st.get("hasUser"), st.get("hasPwd"), st.get("userVal"),
-                    st.get("pwdLen"), st.get("btnCount")))
-                log("页面文字：%s" % (st.get("head") or "")[:160])
-            try:
-                tmp.evaluate("""() => {
-                    const q = s => document.querySelector(s);
-                    const u = q('input#hwidInput') || q('input[name="username"]') || q('input[type=text]');
-                    if (u) { u.focus(); u.click(); }
-                    const p = q('input[type=password]');
-                    if (p) { p.focus(); p.click(); }
-                }""")
-            except Exception:
-                pass
-            if st.get("hasPwd") and st.get("pwdLen") and st.get("btnCount") and not clicked:
-                clicked = True
-                try:
-                    tmp.evaluate("""() => {
-                        const bs = [...document.querySelectorAll('button,a,div,span')]
-                            .filter(b => /^(登录|立即登录)$/.test((b.textContent || '').trim()) && b.offsetParent !== null);
-                        const b = bs[bs.length - 1];
-                        if (b) { b.click(); return true; }
-                        const form = document.querySelector('form');
-                        if (form) { form.submit(); return 'form'; }
-                        return false;
-                    }""")
-                    log("已点击登录按钮")
-                except Exception as e:
-                    log("点击登录失败：%s" % e)
-                idle(4)
-                try:
-                    st = tmp.evaluate(LOGIN_PROBE_JS)
-                except Exception:
-                    break
-                if "auth.huaweicloud.com" not in (st.get("url") or ""):
-                    log("登录后已离开登录页：%s" % (st.get("url") or "")[:80])
-                    break
-        try:
-            page = PAGES["grow"]
-            page.goto(GROW, wait_until="domcontentloaded", timeout=30000)
+        tmp = _CTX.new_page()
+        tmp.set_default_timeout(8000)
+        tmp.goto(AUTH_URL, wait_until="domcontentloaded", timeout=25000)
+        idle(2)
+        tab = _auth_click(tmp, ["账号密码登录", "密码登录", "账号登录", "密码"])
+        if tab:
+            log("登录页切到「%s」" % tab)
             idle(2)
-            info = grow_info()
-            STATE.update(state="live", user=info.get("domain_name"), points=info.get("total_points"))
-            dump_cookies(_CTX)
-            log("✅ 自动重新登录成功：%s / %s 分" % (STATE["user"], STATE["points"]))
-            ok = True
-        except AuthExpired:
-            log("自动登录后仍然 401 —— 可能需要短信/扫码验证，请在 noVNC 里手动登录")
-        except BrowserDead:
-            raise
-        except Exception as e:
-            log("自动登录后验证失败：%s" % e)
-        return ok
+
+        u = _auth_input(tmp, ['input#hwidInput', 'input[name="username"]', 'input[type=text]'])
+        pwd = _auth_input(tmp, ['input[type=password]'])
+        if u is None or pwd is None:
+            log("登录页结构不认识（user=%s pwd=%s），交人工：%s"
+                % (bool(u), bool(pwd), safe_url(tmp)[:80]))
+            return False
+        for loc in (u, pwd):
+            try:
+                loc.click(timeout=5000)
+            except Exception:
+                pass
+
+        ulen = plen = 0
+        for _ in range(25):
+            if time.time() > deadline:
+                break
+            try:
+                ulen = len(u.input_value(timeout=2000) or "")
+            except Exception:
+                ulen = -1
+            try:
+                plen = len(pwd.input_value(timeout=2000) or "")
+            except Exception:
+                plen = -1
+            if ulen > 0 and plen > 0:
+                break
+            idle(1)
+        log("登录页自动填充：账号长度=%s 密码长度=%s" % (ulen, plen))
+        if not (ulen > 0 and plen > 0):
+            log("浏览器没自动填充（密码库为空或需要授权）→ 不等了，交人工登录")
+            notify("login",
+                   "登录态掉了，且浏览器密码库没自动填充。打开 %s/console →「打开远程桌面」手动登录一次；"
+                   "顺手在 Chrome 里勾「保存密码」，之后就能自动重登" % PUBLIC_URL,
+                   once_key="need-login")
+            return False
+
+        btn = _auth_input(tmp, ["button:has-text('登录')", "a:has-text('登录')", "button[type=submit]"])
+        if btn is not None:
+            try:
+                btn.click(timeout=6000)
+                log("已点击登录按钮")
+            except Exception as e:
+                log("点击登录失败：%s" % str(e)[:90])
+        idle(3)
+
+        for _ in range(30):
+            if time.time() > deadline:
+                log("自动重登超时（180 秒），放弃这一轮")
+                break
+            if "auth.huaweicloud.com" not in (tmp.url or ""):
+                log("已离开登录页：%s" % (tmp.url or "")[:80])
+                break
+            hit = _auth_click(tmp, ["不保护", "暂不", "跳过", "稍后", "以后再说", "不启用"], timeout=2000)
+            if hit:
+                log("二次验证提示 → 点了「%s」" % hit)
+            idle(2)
+
+        page = PAGES["grow"]
+        page.goto(GROW, wait_until="domcontentloaded", timeout=30000)
+        idle(2)
+        info = grow_info()
+        STATE.update(state="live", user=info.get("domain_name"), points=info.get("total_points"))
+        dump_cookies(_CTX)
+        log("✅ 自动重新登录成功：%s / %s 分" % (STATE["user"], STATE["points"]))
+        ok = True
+    except AuthExpired:
+        log("自动登录后仍然 401 —— 需要短信/扫码/人工验证，请在 noVNC 里手动登录")
+    except BrowserDead:
+        raise
+    except Exception as e:
+        log("自动重登失败：%s" % str(e)[:120])
     finally:
         if tmp is not None:
             try:
                 tmp.close()
             except Exception:
                 pass
+    return ok
 
 
 def dump_cookies(ctx):
@@ -1496,19 +1526,23 @@ def ai_native_issue_weekly():
 
 
 def refresh_summary():
-    """把任务/积分汇总到 STATE，供 WebUI 面板读取（HTTP 线程不碰 Playwright）。"""
+    """把任务/积分汇总到 STATE，供 WebUI 面板读取（HTTP 线程不碰 Playwright）。
+
+    返回 "ok" / "auth" / "err"：保活要靠 "auth" 判断会话真死了。以前这里把 401
+    吞成 summary.error，面板会一直显示 live，掩盖掉掉登录。
+    """
     try:
         info = grow_info()
         grow = grow_tasks().get("records") or []
         harm = harmony_tasks()
     except AuthExpired:
         STATE["summary"] = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "error": "登录态失效"}
-        return
+        return "auth"
     except BrowserDead:
         raise
     except Exception as e:
         STATE["summary"] = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "error": str(e)[:120]}
-        return
+        return "err"
     rows = []
     for t in grow:
         rows.append({"src": "成长中心", "title": t.get("title"), "points": t.get("points"),
@@ -1522,6 +1556,7 @@ def refresh_summary():
     STATE["summary"] = {"at": time.strftime("%Y-%m-%d %H:%M:%S"),
                         "date": time.strftime("%Y-%m-%d"),
                         "done": sum(1 for r in rows if r["done"]), "total": len(rows)}
+    return "ok"
 
 
 def run_daily(today, force=False):
@@ -1638,14 +1673,17 @@ def keepalive():
         raise
     except Exception as e:
         log("鸿蒙接口异常（不影响保活）：%s" % e)
-    try:
-        refresh_summary()
-    except AuthExpired:
-        pass
-    except BrowserDead:
-        raise
-    except Exception as e:
-        log("汇总面板数据失败：%s" % str(e)[:90])
+    if time.time() - LAST_SUMMARY["t"] >= SUMMARY_MIN * 60:
+        try:
+            if refresh_summary() == "auth":
+                raise AuthExpired("汇总任务时 401")
+            LAST_SUMMARY["t"] = time.time()
+        except AuthExpired:
+            raise
+        except BrowserDead:
+            raise
+        except Exception as e:
+            log("汇总面板数据失败：%s" % str(e)[:90])
     old = STATE.get("points")
     changed = pts != old
     STATE.update(points=pts, user=info.get("domain_name"), state="live",
