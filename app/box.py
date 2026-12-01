@@ -37,7 +37,7 @@ PRACTICE_PAGE = HARMONY + "cloud/version-select"
 HANDS_ON = "https://hands-on-agent.developer.huaweicloud.com/#tasks"
 BASE = "https://grow-dataset.developer.huaweicloud.com/api/v1/hdgrowservice"
 
-VERSION = "0.2.4"
+VERSION = "0.3.1"
 PORT = int(os.getenv("BOX_PORT", "8799"))
 VNC_PORT = os.getenv("VNC_PORT", "8898")
 # noVNC/websockify 只在容器内监听（host 网络下绑 127.0.0.1 = 仅本机可达），对外统一走 BOX_PORT
@@ -81,6 +81,7 @@ LOGIN_TRY = {"last": 0.0}
 LAST_SUMMARY = {"t": 0.0}
 LAST_COOKIE = {"t": 0.0}
 LAST_CK = {"n": None, "missing": []}
+KEEPALIVE_HINT = {"t": 0.0}
 WATCH = {"beat": time.time()}
 
 
@@ -263,6 +264,50 @@ def pump_jobs():
             try:
                 ok = auto_relogin(force=bool(job.get("force")))
                 out = {"ok": bool(ok), "state": STATE.get("state"), "points": STATE.get("points")}
+            except Exception as e:
+                out = {"ok": False, "error": str(e)[:200]}
+            finally:
+                BUSY = False
+            with JOB_CV:
+                job["result"] = out
+                job["done"] = True
+                JOB_CV.notify_all()
+            continue
+        if job.get("kind") == "frames":
+            try:
+                out = dump_frames(job.get("target") or "show", job.get("click") or "")
+            except Exception as e:
+                out = {"ok": False, "error": str(e)[:200]}
+            with JOB_CV:
+                job["result"] = out
+                job["done"] = True
+                JOB_CV.notify_all()
+            continue
+        if job.get("kind") == "practice":
+            BUSY = True
+            try:
+                ok = run_practice()
+                out = {"ok": bool(ok), "practice": STATE.get("practice"), "points": STATE.get("points")}
+            except Exception as e:
+                out = {"ok": False, "error": str(e)[:200]}
+            finally:
+                BUSY = False
+            with JOB_CV:
+                job["result"] = out
+                job["done"] = True
+                JOB_CV.notify_all()
+            continue
+        if job.get("kind") == "weekly":
+            BUSY = True
+            try:
+                ok1 = agent_star_weekly()
+                ok2 = agent_issue_weekly()
+                try:
+                    refresh_summary()
+                except Exception:
+                    pass
+                out = {"ok": bool(ok1 or ok2), "star": bool(ok1), "issue": bool(ok2),
+                       "points": STATE.get("points")}
             except Exception as e:
                 out = {"ok": False, "error": str(e)[:200]}
             finally:
@@ -660,13 +705,37 @@ def auto_relogin(force=False):
                             break
                 log("登录页自动填充：账号长度=%s 密码长度=%s" % (ulen, plen))
                 if ulen > 0 and plen > 0:
-                    btn = _auth_input(tmp, ["button:has-text('登录')", "a:has-text('登录')", "button[type=submit]"])
-                    if btn is not None:
+                    # 华为云登录按钮不是 <button>，而是 div.hwid-btn.hwid-btn-primary
+                    # （0.2.4 实测 DOM：div.hwid-login-btn-wrap > div.hwid-btn.hwid-btn-primary > span「登录」）。
+                    # 原来只找 button/a，全部落空 → 填好了却从不点击，用户看到的就是「没触发自动点击」。
+                    hit = ""
+                    for sel in ("div.hwid-btn-primary", ".hwid-login-btn-wrap",
+                                "button:has-text('登录')", "button[type=submit]"):
                         try:
-                            btn.click(timeout=6000)
-                            log("已点击登录按钮")
+                            loc = tmp.locator(sel)
+                            for i in range(min(loc.count(), 6)):
+                                el = loc.nth(i)
+                                if el.is_visible():
+                                    el.click(timeout=6000)
+                                    hit = sel
+                                    break
                         except Exception as e:
-                            log("点击登录失败：%s" % str(e)[:90])
+                            log("点登录按钮（%s）失败：%s" % (sel, str(e)[:70]))
+                        if hit:
+                            break
+                    if not hit:
+                        # 兜底：按文字点，但排除「扫码登录 / 密码登录」这类 tab
+                        try:
+                            loc = tmp.get_by_text("登录", exact=True)
+                            for i in range(min(loc.count(), 8)):
+                                el = loc.nth(i)
+                                if el.is_visible():
+                                    el.click(timeout=5000)
+                                    hit = "text:登录"
+                                    break
+                        except Exception:
+                            pass
+                    log("已点击登录按钮（%s）" % hit if hit else "找不到登录按钮：页面结构变了，需要人工")
                     idle(3)
                 else:
                     log("密码库没填上（账号长度=%s 密码长度=%s）；Chromium 不会自动填密码，需在 noVNC 里手动点一次已保存条目" % (ulen, plen))
@@ -686,7 +755,22 @@ def auto_relogin(force=False):
         page = PAGES["grow"]
         page.goto(GROW, wait_until="domcontentloaded", timeout=30000)
         idle(2)
-        info = grow_info()
+        # 登录刚完成时服务端会话可能还没在业务域生效（11:02 实测：登录页已经回跳到成长中心，
+        # 但紧接着那次 grow_info 还是 401，20 秒后就正常了）。这里重试 6 轮再判失败。
+        info = None
+        last_err = None
+        for i in range(6):
+            try:
+                info = grow_info()
+                break
+            except AuthExpired as e:
+                last_err = e
+                idle(5)
+            except Exception as e:
+                last_err = e
+                idle(3)
+        if info is None:
+            raise AuthExpired(str(last_err)[:120])
         STATE.update(state="live", user=info.get("domain_name"), points=info.get("total_points"))
         refresh_cookies()
         dump_cookies(_CTX)
@@ -695,9 +779,15 @@ def auto_relogin(force=False):
         ok = True
     except AuthExpired:
         log("自动登录后仍然 401 —— 需要短信/扫码/人工验证，请在 noVNC 里手动登录")
+        try:
+            if tmp is not None:
+                log("重登结束页：%s" % (safe_url(tmp) or "")[:100])
+                log("重登结束页文本：%s" % ((tmp.inner_text("body", timeout=3000) or "").replace("\n", " ")[:200]))
+        except Exception:
+            pass
         notify("login",
-               "自动重登没成功（SSO 已失效且浏览器密码库没填充）。打开 %s/console →「打开远程桌面」手动登录一次，"
-               "顺手勾「保存密码」，之后才能自动重登" % PUBLIC_URL,
+               "自动重登没成功（SSO 已失效）。打开 %s/console →「打开远程桌面」手动登录一次；"
+               "日志里有「重登结束页」指明卡在哪一步（短信/验证码/密码错误）" % PUBLIC_URL,
                once_key="need-login")
     except BrowserDead:
         raise
@@ -710,6 +800,53 @@ def auto_relogin(force=False):
             except Exception:
                 pass
     return ok
+
+
+def dump_frames(target="show", click=""):
+    """把某个标签页的 iframe 树和文本 dump 出来 —— 鸿蒙实践中心的 WebUI 在跨域 iframe 里，
+    页面内 JS 拿不到，只能走 Playwright 的 frame API。"""
+    page = PAGES.get(target)
+    if page is None:
+        return {"ok": False, "error": "no such tab"}
+    hit = ""
+    if click:
+        # 在 URL 含 workspace 的 frame 里按文字点一个按钮（跨域 iframe 只能这么点）
+        for f in page.frames:
+            if "workspace.developer.huaweicloud.com" not in (f.url or ""):
+                continue
+            try:
+                loc = f.get_by_text(click, exact=True)
+                for i in range(min(loc.count(), 6)):
+                    el = loc.nth(i)
+                    if el.is_visible():
+                        el.click(timeout=8000)
+                        hit = "clicked:%s" % click
+                        break
+            except Exception as e:
+                hit = "click err %s" % str(e)[:80]
+            if hit:
+                break
+        idle(2)
+    out = []
+    for f in page.frames:
+        item = {"url": (f.url or "")[:120], "name": f.name or ""}
+        try:
+            item["text"] = ((f.inner_text("body", timeout=4000) or "").replace("\n", " "))[:400]
+        except Exception as e:
+            item["text"] = "ERR %s" % str(e)[:60]
+        try:
+            item["inputs"] = [{"ph": (el.get_attribute("placeholder") or "")[:40],
+                               "vis": el.is_visible()}
+                              for el in f.locator("input").all()[:8]]
+        except Exception:
+            pass
+        try:
+            item["buttons"] = [(el.inner_text() or "").strip()[:14]
+                               for el in f.locator("button").all()[:12] if el.is_visible()]
+        except Exception:
+            pass
+        out.append(item)
+    return {"ok": True, "url": safe_url(page), "clicked": hit, "frames": out}
 
 
 def sso_cip():
@@ -972,15 +1109,164 @@ def open_trial(page):
     return False
 
 
+PRACTICE_STATE = DATA / "practice.json"
+
+
+def _ws_frame(page, timeout=1500):
+    """等鸿蒙实践中心 WebUI 的 iframe（*.workspace.developer.huaweicloud.com/project）出现。
+
+    这就是 11-30 卡在 `脚本流程：workspace` 的那一步：WebUI 在跨域 iframe 里，
+    页面内脚本靠 setTimeout 等 30 秒就放弃了；Python 侧按 frame 轮询才可靠。
+    """
+    end = time.time() + timeout
+    seen = ""
+    urls = []
+    while time.time() < end:
+        urls = []
+        for f in page.frames:
+            u = f.url or ""
+            if "workspace.developer.huaweicloud.com" not in u:
+                continue
+            urls.append(u[:80])
+            # 0.2.8：不再要求 URL 里一定有 /project（SPA 路由可能晚一拍），
+            # 只要这个 workspace frame 里有「项目管理 / 新建项目」就认为 WebUI 就绪。
+            try:
+                txt = f.inner_text("body", timeout=4000) or ""
+            except Exception as e:
+                seen = str(e)[:60]
+                continue
+            if "新建项目" in txt or "项目管理" in txt:
+                log("WebUI 就绪：%s" % u[:90])
+                return f
+        # 进 devstation 时会有「临时凭据 / 同意」弹窗，不点它工作台不会加载
+        try:
+            for t in ("同意", "确定", "我已知晓"):
+                loc = page.get_by_text(t, exact=True)
+                for i in range(min(loc.count(), 3)):
+                    el = loc.nth(i)
+                    if el.is_visible():
+                        el.click(timeout=3000)
+                        log("已点「%s」" % t)
+                        break
+        except Exception:
+            pass
+        # 等容器开机的这几分钟里别让会话干着：每 5 分钟做一次保活
+        if time.time() - KEEPALIVE_HINT["t"] > 300:
+            KEEPALIVE_HINT["t"] = time.time()
+            try:
+                keepalive()
+            except Exception as e:
+                log("等 WebUI 期间保活失败：%s" % str(e)[:80])
+        idle(3)
+    log("等 WebUI iframe 超时（最后异常：%s；见到的 frame：%s）"
+        % (seen or "无", " | ".join(urls) or "无"))
+    return None
+
+
+def _practice_repo():
+    """每周实践要换案例（同一案例 30 天内不给分），所以按周轮换仓库。"""
+    try:
+        st = json.loads(PRACTICE_STATE.read_text())
+    except Exception:
+        st = {}
+    repos = _case_repos() or []
+    if not repos:
+        return ""
+    used = [x for x in (st.get("used") or []) if isinstance(x, str)]
+    free = [r for r in repos if r not in used[-6:]]
+    pick = (free or repos)[0]
+    st["pick"] = pick
+    try:
+        PRACTICE_STATE.write_text(json.dumps(st, ensure_ascii=False, indent=1))
+    except Exception:
+        pass
+    return pick
+
+
+def practice_create_project(page, name, repo, fr=None):
+    """在 WebUI iframe 里新建项目：名称 / 目录 / 案例仓 → 创建。"""
+    if fr is None:
+        fr = _ws_frame(page)
+    if fr is None:
+        return None
+    try:
+        btn = fr.get_by_text("新建项目", exact=True)
+        for i in range(min(btn.count(), 4)):
+            el = btn.nth(i)
+            if el.is_visible():
+                el.click(timeout=8000)
+                log("已点「新建项目」")
+                break
+        idle(2)
+        # 实测 DOM（0.2.9）：名称 *、本地工作目录 *（规则只允许英文数字与 - _ . /）、
+        # Git 仓库地址（可选，SSH 与 HTTPS 两个输入框，HTTPS 那个直接可用）。
+        fills = [("input[placeholder='请输入项目名称']", name),
+                 ("input[placeholder^='如 my-app']", name),
+                 ("input[placeholder^='https://gitcode.com']", repo)]
+        done = []
+        for sel, val in fills:
+            ok = False
+            try:
+                loc = fr.locator(sel)
+                for i in range(min(loc.count(), 3)):
+                    el = loc.nth(i)
+                    if el.is_visible():
+                        el.fill(val, timeout=8000)
+                        ok = True
+                        break
+            except Exception as e:
+                log("填 %s 失败：%s" % (sel, str(e)[:60]))
+            done.append("%s=%s" % (sel.split("'")[1][:12], ok))
+        log("表单：%s" % " ".join(done))
+        try:
+            phs = [(el.get_attribute("placeholder") or "")[:30]
+                   for el in fr.locator("input").all()[:10] if el.is_visible()]
+            btns = [(el.inner_text() or "").strip()[:10]
+                    for el in fr.locator("button").all()[:12] if el.is_visible()]
+            log("弹窗内可见输入框：%s ｜ 按钮：%s" % (phs or "无", btns or "无"))
+        except Exception:
+            pass
+        try:
+            c = fr.get_by_text("创建", exact=True)
+            for i in range(min(c.count(), 6)):
+                el = c.nth(i)
+                if el.is_visible():
+                    el.click(timeout=8000)
+                    log("已点「创建」")
+                    break
+        except Exception as e:
+            log("点创建失败：%s" % str(e)[:70])
+        idle(5)
+        try:
+            txt = (fr.inner_text("body", timeout=5000) or "").replace("\n", " ")
+            if name in txt:
+                log("项目已出现在列表：%s" % txt[:120])
+            elif "暂无项目" in txt:
+                log("创建后仍显示「暂无项目」——表单没提交成功，看上面的表单日志")
+            else:
+                log("创建后 WebUI：%s" % txt[:140])
+        except Exception:
+            pass
+        return fr
+    except Exception as e:
+        log("新建项目流程异常：%s" % str(e)[:110])
+        return fr
+
+
 def run_practice():
     """每周云端实践：打开体验版入口，剩下交给注入的脚本。"""
     STATE["practice"] = "running"
     name = "auto-" + time.strftime("%m%d")
     log("云端实践：选体验版 → 立即进入 → 注入脚本接手建项目")
-    kv = _read_kv()
-    kv["lite"] = True
-    kv["flow"] = {"step": "enter", "name": name, "at": int(time.time() * 1000)}
-    _write_kv(kv)
+    # 0.2.9：不再把流程交给注入脚本（它靠 setTimeout 等跨域 iframe，等不到）。
+    # 顺手把脚本里的 flow 清空，避免它和 Python 侧同时点「新建项目」。
+    try:
+        kv = _read_kv()
+        kv["lite"] = True
+        kv["flow"] = None
+        _write_kv(kv)
+    except Exception:
+        pass
     page = PAGES["show"]
     page.bring_to_front()
     try:
@@ -996,6 +1282,22 @@ def run_practice():
         STATE["practice"] = "error"
         return False
 
+    # 0.2.6：建项目改成 Python 侧直接操作 iframe。原来靠注入脚本在页面里 setTimeout 等
+    # WebUI 就绪，30 秒就放弃 —— 11-30 卡在 `脚本流程：workspace` 就是这个原因。
+    repo = _practice_repo() or ""
+    repo_url = ("https://gitcode.com/%s.git" % repo) if repo and "/" in repo else ""
+    log("云端实践：等 WebUI 就绪（最多 %s 分钟；体验版容器开机 + 装 WebUI 实测 1-20 分钟不等），案例仓 %s"
+        % (os.getenv("PRACTICE_FRAME_MIN", "25"), repo_url or "（用默认）"))
+    fr = None
+    try:
+        fr = _ws_frame(page, timeout=int(os.getenv("PRACTICE_FRAME_MIN", "25")) * 60)
+        if fr is not None:
+            practice_create_project(page, name, repo_url, fr)
+        else:
+            log("WebUI 一直没出现，先按「还没建项目」继续轮询，稍后再试建")
+    except Exception as e:
+        log("建项目流程异常：%s" % str(e)[:120])
+
     deadline = time.time() + PRACTICE_WAIT_MIN * 60
     seen = None
     while time.time() < deadline:
@@ -1004,12 +1306,32 @@ def run_practice():
             if is_done(cp):
                 STATE["practice"] = "done"
                 clear_flow()
-                log("✅ 云端实践 100 分已完成")
+                try:
+                    st = json.loads(PRACTICE_STATE.read_text())
+                except Exception:
+                    st = {}
+                used = st.get("used") or []
+                if repo and repo not in used:
+                    used.append(repo)
+                st["used"] = used[-8:]
+                try:
+                    PRACTICE_STATE.write_text(json.dumps(st, ensure_ascii=False, indent=1))
+                except Exception:
+                    pass
+                log("✅ 云端实践 100 分已完成（案例仓 %s）" % (repo or "默认"))
                 return True
             step = flow_step()
             if step != seen:
                 seen = step
-                log("脚本流程：%s" % (step or "（尚未开始，可能按钮文案变了）"))
+                try:
+                    ws = [f for f in page.frames if "workspace.developer" in (f.url or "")]
+                    if ws:
+                        txt = (ws[0].inner_text("body", timeout=3000) or "").replace("\n", " ")
+                        log("脚本流程：%s ｜ WebUI：%s" % (step or "-", txt[:120]))
+                    else:
+                        log("脚本流程：%s ｜ WebUI iframe 还没出现" % (step or "-"))
+                except Exception:
+                    log("脚本流程：%s" % (step or "-"))
         except AuthExpired:
             log("轮询时登录态失效")
             return False
@@ -1611,6 +1933,172 @@ def ai_native_case_daily():
     return False
 
 
+HOA_ORG = os.getenv("HOA_ORG", "agent-best-practices")
+AGENT_STATE = DATA / "agent_weekly.json"
+
+
+def _agent_repos():
+    """AI Agent 开发实践中心的代码仓（全在 GitCode 的 agent-best-practices 组里）。"""
+    repos = gitcode("/orgs/%s/repos?per_page=100" % HOA_ORG) or []
+    out = []
+    for r in repos:
+        ns = (r.get("namespace") or {}).get("path") or HOA_ORG
+        path = r.get("path") or ""
+        if path:
+            out.append({"id": r.get("id"), "path": path, "ns": ns,
+                        "full": "%s/%s" % (ns, path), "name": r.get("name") or path,
+                        "brief": (r.get("description") or "")[:200]})
+    return out
+
+
+def _agent_last():
+    try:
+        return json.loads(AGENT_STATE.read_text())
+    except Exception:
+        return {}
+
+
+def _agent_save(d):
+    try:
+        AGENT_STATE.write_text(json.dumps(d, ensure_ascii=False, indent=1))
+    except Exception:
+        pass
+
+
+def _grow_done(tag):
+    try:
+        for t in (grow_tasks().get("records") or []):
+            if t.get("task_tag") == tag:
+                return bool(t.get("is_finish"))
+    except Exception as e:
+        log("查任务状态失败：%s" % str(e)[:80])
+    return False
+
+
+def _wait_grow(tag, minutes=12, every=20):
+    """平台是服务端异步核对的，动作做完要等它自己算分 —— 别急着判失败。"""
+    end = time.time() + minutes * 60
+    while time.time() < end:
+        if _grow_done(tag):
+            return True
+        idle(every)
+    return _grow_done(tag)
+
+
+def agent_star_weekly():
+    """每周 Star 一个 Agent 开发实践中心代码仓（star_practice_repo，50 分）。"""
+    if _grow_done("star_practice_repo"):
+        log("每周 Star 实践中心代码仓：本周已完成，跳过")
+        return True
+    if not _gtoken():
+        notify("agent", "每周 Star 任务缺 GitCode 令牌，做不了", once_key="agent-token")
+        return False
+    repos = _agent_repos()
+    if not repos:
+        log("拿不到 agent-best-practices 的仓列表")
+        return False
+    starred = gitcode("/user/starred?per_page=100") or []
+    have = {x.get("id") for x in starred if isinstance(x, dict)}
+    free = [r for r in repos if r.get("id") not in have]
+    if free:
+        tgt = free[0]
+        log("每周 Star：选未 Star 过的 %s（组内 %d 个，未 Star %d 个）" % (tgt["full"], len(repos), len(free)))
+        r = gitcode("/repos/%s/star" % tgt["full"], "POST")
+    else:
+        tgt = repos[0]
+        log("组内都 Star 过了 → 取消再 Star 一次 %s（真实操作）" % tgt["full"])
+        gitcode("/repos/%s/star" % tgt["full"], "DELETE")
+        idle(2)
+        r = gitcode("/repos/%s/star" % tgt["full"], "POST")
+    if r is None:
+        notify("agent", "每周 Star %s 失败（接口报错）" % tgt["full"], once_key="agent-star-fail")
+        return False
+    log("已 Star %s（star_count=%s），等平台核对" % (tgt["full"], r.get("star_count")))
+    if _wait_grow("star_practice_repo"):
+        log("✅ 每周 Star 50 分已到账（%s）" % tgt["full"])
+        return True
+    log("已 Star 但 12 分钟内没到账（平台核对有延迟），下次跑会再查")
+    return False
+
+
+def agent_issue_weekly():
+    """每周给 Agent 开发实践中心代码仓提 Issue（issue_feedback_practice_repo，60 分）。
+
+    判定只要求「标题≥3 字、正文≥5 字」的 Issue 存在且作者是绑定的 GitCode 账号，
+    所以文案必须是真的建议，不做无意义刷贴。
+    """
+    if _grow_done("issue_feedback_practice_repo"):
+        log("每周给实践中心提 Issue：本周已完成，跳过")
+        return True
+    if not _gtoken():
+        notify("agent", "每周 Issue 任务缺 GitCode 令牌，做不了", once_key="agent-token")
+        return False
+    repos = _agent_repos()
+    if not repos:
+        return False
+    st = _agent_last()
+    # 冷却：平台核对是异步的，刚提过就别再刷一条同样的 Issue，先等它算分
+    last = st.get("last_issue") or {}
+    try:
+        last_ts = time.mktime(time.strptime(last.get("at", ""), "%Y-%m-%d %H:%M:%S"))
+    except Exception:
+        last_ts = 0
+    if last_ts and time.time() - last_ts < 3600:
+        log("1 小时内已提过 Issue（%s），先等平台核对，不重复提交" % (last.get("url") or ""))
+        return _wait_grow("issue_feedback_practice_repo", minutes=6)
+    idx = int(st.get("issue_idx", 0)) % len(repos)
+    tgt = repos[idx]
+    title = "建议：补充 README 的环境要求与最小可运行示例（%s）" % tgt["name"]
+    body = ("使用 %s 时，README 里没有写清环境依赖和最小可运行步骤，新同学第一次跑容易卡在环境上。\n\n"
+            "建议补充：\n1. 需要的运行时版本（Python / Node 等）；\n"
+            "2. 需要配置的环境变量名（不需要真实值）；\n3. 一条最小可运行命令与期望输出。\n\n"
+            "如维护者同意，我可以按这个结构提一个 README 的 PR。" % tgt["name"])
+    try:
+        if ai_ready():
+            txt = ai_chat([
+                {"role": "system", "content": "你是开源项目贡献者。写一条具体、可执行、不空泛的 issue。"
+                                               "第一行必须是「标题：<不超过40字>」，空一行后是 Markdown 正文，150 字内。"},
+                {"role": "user", "content": "仓库：%s\n简介：%s\n请提一个改进 README/使用体验的具体建议 Issue。"
+                                            % (tgt["full"], tgt["brief"] or "（无简介）")},
+            ], max_tokens=400)
+            if txt:
+                lines = txt.strip().splitlines()
+                t2 = lines[0].split("：", 1)[-1].split(":", 1)[-1].strip()
+                b2 = "\n".join(lines[1:]).strip()
+                if len(t2) >= 3 and len(b2) >= 5:
+                    title, body = t2[:80], b2
+                    log("AI 生成 Issue 文案：%s" % title)
+    except Exception as e:
+        log("AI 生成文案失败（用模板）：%s" % str(e)[:80])
+    r = gitcode("/repos/%s/issues" % tgt["full"], "POST", {"title": title, "body": body})
+    if not isinstance(r, dict) or not r.get("html_url"):
+        notify("agent", "每周 Issue 提交失败：%s" % str(r)[:120], once_key="agent-issue-fail")
+        return False
+    st["issue_idx"] = idx + 1
+    st["last_issue"] = {"url": r.get("html_url"), "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    _agent_save(st)
+    log("✅ 已提 Issue #%s：%s" % (r.get("number"), r.get("html_url")))
+    if _wait_grow("issue_feedback_practice_repo", minutes=15):
+        log("✅ 每周 Issue 60 分已到账")
+        return True
+    log("Issue 已提，但 15 分钟内没到账（平台核对有延迟），下次跑会再查")
+    return False
+
+
+def weekly_agent_tasks():
+    log("—— 每周任务（Agent 开发实践中心）——")
+    a = b = False
+    try:
+        a = agent_star_weekly()
+    except Exception as e:
+        log("每周 Star 异常：%s" % str(e)[:120])
+    try:
+        b = agent_issue_weekly()
+    except Exception as e:
+        log("每周 Issue 异常：%s" % str(e)[:120])
+    return a and b
+
+
 def ai_native_issue_weekly():
     """给AI云原生开发实践中心提 Issue 60 分/周：先确保 GitCode 绑定，再提一条有依据的 Issue。"""
     log("AI云原生 Issue：查本周状态")
@@ -1764,6 +2252,15 @@ def run_daily(today, force=False):
             raise
         except Exception as e:
             log("AI云原生 Issue 环节异常：%s" % e)
+        try:
+            weekly_agent_tasks()
+        except AuthExpired:
+            STATE["state"] = "need_login"
+            log("每周 Agent 任务环节登录态失效")
+        except BrowserDead:
+            raise
+        except Exception as e:
+            log("每周 Agent 任务环节异常：%s" % e)
     else:
         log("跳过 AI 云原生实践中心任务（DO_AIDEV=0）")
     try:
@@ -2154,6 +2651,33 @@ class Handler(BaseHTTPRequestHandler):
                 JOBS.append({"kind": "aidev", "result": None, "done": False})
                 JOB_CV.notify_all()
             self._send('{"queued":true,"note":"会真打开案例详情停留 30 秒并点【开始实践】；Issue 走 GitCode 接口"}')
+            return
+        if self.path.startswith("/frames"):
+            if os.getenv("BOX_DEBUG", "0") != "1":
+                self._send('{"ok":false,"error":"BOX_DEBUG=0"}')
+                return
+            q = parse_qs(urlparse(self.path).query)
+            job = {"kind": "frames", "target": q.get("t", ["show"])[0],
+                   "click": q.get("click", [""])[0], "result": None, "done": False}
+            with JOB_CV:
+                JOBS.append(job)
+                JOB_CV.notify_all()
+                end = time.time() + 40
+                while not job["done"] and time.time() < end:
+                    JOB_CV.wait(0.5)
+            self._send(json.dumps(job["result"] or {"ok": False, "error": "主循环没接任务"}, ensure_ascii=False))
+            return
+        if self.path.startswith("/practice"):
+            with JOB_CV:
+                JOBS.append({"kind": "practice", "result": None, "done": False})
+                JOB_CV.notify_all()
+            self._send('{"queued":true,"note":"云端实践：体验版 → WebUI 建项目（会真跑，约 3-10 分钟）"}')
+            return
+        if self.path.startswith("/weekly"):
+            with JOB_CV:
+                JOBS.append({"kind": "weekly", "result": None, "done": False})
+                JOB_CV.notify_all()
+            self._send('{"queued":true,"note":"每周任务：Agent 实践中心 Star + Issue（真操作，平台异步核对，可能要等几分钟）"}')
             return
         if self.path.startswith("/star"):
             with JOB_CV:

@@ -7,6 +7,69 @@
 
 ---
 
+## [0.3.1] — 2026-12-01
+
+### 症状
+
+云端实践一直停在「WebUI 就绪」这一步（旧版日志是 `脚本流程：workspace`），等 10 分钟超时，连带 `每周实践一次鸿蒙案例`(100) 一起丢。
+
+### 根因（逐个排除后剩下的三个）
+
+1. **临时凭据弹窗没人点。** 点「立即进入」后 devstation 会弹「同意」确认，旧版靠注入脚本连点；0.2.9 把流程收回到 Python 后没人点，工作台就不加载 → WebUI iframe 永远不出现。
+2. **等 iframe 的时间不够。** 体验版容器是**每次进入都新建**的，实测开机 + 装 WebUI 从 20 秒到 20 分钟不等；旧逻辑 3 分钟就放弃。
+3. **等待期间没有保活。** 这段最长 25 分钟，主循环被占住，保活停摆，会话容易被判空闲。
+
+### 修法
+
+- `_ws_frame()` 等待期间每次循环点一遍「同意 / 确定 / 我已知晓」，并每 5 分钟调一次 `keepalive()`。
+- 等 iframe 上限提到 25 分钟（`PRACTICE_FRAME_MIN`），就绪条件放宽成「frame 里有『新建项目』或『项目管理』」，不再要求 URL 里必须有 `/project`。
+- `practice_create_project()` 按实测 DOM 填三个框：`input[placeholder='请输入项目名称']`、`input[placeholder^='如 my-app']`（本地工作目录）、`input[placeholder^='https://gitcode.com']`（Git 仓库地址 HTTPS），再点「创建」，并回读列表确认项目出现。
+- 案例仓按周轮换（`data/practice.json` 记用过的仓），因为同一案例 30 天内重复实践不给分。
+
+### 验证（2026-12-01 13:06）
+
+```
+13:06:11 已点击「立即进入」
+13:06:31 WebUI 就绪：https://18000-….workspace.developer.huaweicloud.com/project
+13:06:31 已点「新建项目」
+13:06:33 表单：请输入项目名称=True 如 my-app=True https://gitc=True
+13:06:34 已点「创建」
+13:06:39 项目已出现在列表
+13:06:39 ✅ 云端实践 100 分已完成（案例仓 harmony-practice-center/word-check-in）
+```
+
+之后积分 1480 → 1580，成长中心 13/14 完成，只剩 `在开发者作品展览馆中发布作品`（MONTHLY，需要真发一个作品，属人工项）。
+
+## [0.2.7] — 2026-12-01
+
+### 症状
+
+- 三项周任务一直不动：`每周Star一个Agent开发实践中心代码仓`(50)、`每周给Agent开发实践中心代码仓提 Issue`(60)、`每周实践一次鸿蒙案例`(100)。
+- 掉登录后自动重登「填好了账号密码却从不点登录」，看起来像没触发。
+- 云端实践每次卡在 `脚本流程：workspace`，10 分钟超时后连带丢掉「每周实践一次鸿蒙案例」。
+
+### 根因
+
+1. **前两项周任务根本没有代码路径。** 它们属于另一个站点 `hands-on-agent.developer.huaweicloud.com`（AI Agent 开发实践中心），任务定义里 `url` 就写着那个站；`run_daily()` 里只有 aidevbp 的两项，所以永远不可能自动完成。真实动作是「去 GitCode 的 `agent-best-practices` 组 star 一个仓 / 提一个 Issue」，平台服务端异步核对（实测 star 后约 5 分钟到账、issue 约 10 分钟）。
+2. **登录按钮不是 `<button>`。** 真实 DOM：`div.hwid-login-btn-wrap > div.hwid-btn.hwid-btn-primary > span「登录」`；旧代码只找 `button:has-text('登录')`，一个都匹配不到，于是填完密码就停在原地。
+3. **登录成功的判定太急。** 日志实测：登录页已经回跳到成长中心，紧接着的 `grow_info()` 仍返回 401，20 秒后才正常 —— 业务域会话有传播延迟，旧代码一次 401 就判失败并告警。
+4. **云端实践靠注入脚本在页面里 `setTimeout` 等 WebUI。** 鸿蒙实践中心 WebUI 是跨域 iframe（`18000-xxx.workspace.developer.huaweicloud.com/project`），脚本只等 30 秒就放弃，之后流程状态永远停在 `workspace`。
+
+### 修法
+
+- 新增 `agent_star_weekly()` / `agent_issue_weekly()`：走 GitCode API 在 `agent-best-practices` 组里 star 未 star 过的仓、提一条真实建议 Issue（标题≥3字、正文≥5字），然后轮询成长中心任务状态等平台核对（star 12 分钟、issue 15 分钟）。1 小时内不重复提 Issue，避免刷贴。日任务里自动执行，也可 `POST /weekly` 手动触发。
+- 登录按钮改为依次尝试 `div.hwid-btn-primary` → `.hwid-login-btn-wrap` → `button`，全落空才报「找不到登录按钮」。
+- 登录成功后 `grow_info()` 重试 6 轮（间隔 5 秒）再判失败，并把「重登结束页 URL + 文本」打进日志。
+- 云端实践改成 Python 侧直接操作 iframe：`_ws_frame()` 轮询等 WebUI 就绪（3 分钟），再在 frame 里点「新建项目」、填名称/目录/案例仓、点「创建」。案例仓按周轮换（同一案例 30 天内不给分），记录在 `data/practice.json`。
+- 新增调试端点 `POST /practice`（重跑云端实践）、`POST /frames?t=show&click=新建项目`（dump iframe 树与文本，`BOX_DEBUG=1` 才开）。
+
+### 验证
+
+- `star_practice_repo`：真实 star `agent-best-practices/Usage-of-DeepSeek-Harness-Plugins`（194→195），约 5 分钟后任务 `is_finish=true`，+50 分。
+- `issue_feedback_practice_repo`：真实提 [issues/140](https://gitcode.com/agent-best-practices/pptx-optimizer/issues/140)，约 10 分钟后 `is_finish=true`，+60 分；积分 1370 → 1480。
+- `POST /weekly` 复跑：两条都输出「本周已完成，跳过」。
+- 重登：`11:02` 填写成功（账号 11 位、密码 10 位）→ 点 `div.hwid-btn-primary` → 回跳成长中心 → `登录态有效 1480 分`。
+
 ## [0.2.4] — 2026-11-30
 
 ### 症状
@@ -202,7 +265,7 @@
 
 ---
 
-## 已知限制（截至 0.2.4）
+## 已知限制（截至 0.3.1）
 
 这些是代码里已实现但**尚未在真实故障中观测**的路径，出问题时优先看日志而不是假定它们一定生效：
 
@@ -216,6 +279,8 @@
 
 | 版本 | 日期 | 关键变化 |
 | --- | --- | --- |
+| 0.3.1 | 2026-12-01 | 云端实践跑通（点临时凭据同意 + 等 iframe 25 分钟 + Python 直接建项目），13/14 完成 |
+| 0.2.7 | 2026-12-01 | 补上 Agent 实践中心两项周任务（star / issue）；修登录按钮不点击与登录成功误判；云端实践改 Python 直接操作 iframe |
 | 0.2.4 | 2026-11-30 | `--password-store=basic` 让保存的密码真能自动填充；`cookie 罐`变化与 SSO 绑定 IP 取证；续期默认 10 分钟 |
 | 0.2.3 | 2026-11-30 | cookie 滑动续期（`COOKIE_REFRESH_MIN`），修「浏览器侧 cookie 到点消失被当成服务端掉登录」 |
 | 0.2.2 | 2026-11-30 | 重写自动重登（不再用 evaluate 卡死主循环）；汇总 401 不再被吞；`SUMMARY_MIN` 生效 |
