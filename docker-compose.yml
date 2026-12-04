@@ -1,7 +1,7 @@
 services:
   growhelper:
     # 已发布镜像；改了源码想自己构建就用 docker compose up -d --build
-    image: ${IMAGE:-q807738511/growhelper:0.2.4}
+    image: ${IMAGE:-q807738511/growhelper:0.3.2}
     build:
       context: .
     container_name: growhelper
@@ -24,6 +24,9 @@ services:
       DO_DEVSPACE: "1"
       DO_STAR: "1"
       DO_AIDEV: "1"
+      AIDEV_TECH: ${AIDEV_TECH:-devspace,codearts}
+      AIDEV_TECH_MODE: ${AIDEV_TECH_MODE:-all}
+      AIDEV_WAIT_MIN: ${AIDEV_WAIT_MIN:-20}
       # 告警：onebot / wecom / feishu / serverchan / bark / ntfy / json
       ALERT_KIND: ${ALERT_KIND:-json}
       ALERT_WEBHOOK: ${ALERT_WEBHOOK:-}

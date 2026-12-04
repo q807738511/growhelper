@@ -37,7 +37,7 @@ PRACTICE_PAGE = HARMONY + "cloud/version-select"
 HANDS_ON = "https://hands-on-agent.developer.huaweicloud.com/#tasks"
 BASE = "https://grow-dataset.developer.huaweicloud.com/api/v1/hdgrowservice"
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 PORT = int(os.getenv("BOX_PORT", "8799"))
 VNC_PORT = os.getenv("VNC_PORT", "8898")
 # noVNC/websockify 只在容器内监听（host 网络下绑 127.0.0.1 = 仅本机可达），对外统一走 BOX_PORT
@@ -283,6 +283,67 @@ def pump_jobs():
                 job["done"] = True
                 JOB_CV.notify_all()
             continue
+        if job.get("kind") == "click":
+            res = {"ok": False}
+            try:
+                pg = PAGES.get(job["tab"])
+                if pg is None:
+                    res = {"ok": False, "error": "no such tab"}
+                else:
+                    loc = pg.locator(job["sel"]).first
+                    res = {"ok": True, "count": loc.count(),
+                           "disabled": loc.get_attribute("disabled") if loc.count() else None}
+                    loc.click(timeout=15000)
+                    res["clicked"] = True
+                    res["url"] = safe_url(pg)
+            except Exception as e:
+                res = {"ok": False, "error": str(e)[:200]}
+            with JOB_CV:
+                job["result"] = res
+                job["done"] = True
+                JOB_CV.notify_all()
+            continue
+        if job.get("kind") == "probe":
+            res = {"ok": False, "error": "probe 失败"}
+            try:
+                pg = _CTX.new_page()
+                pg.goto(job["url"], wait_until="domcontentloaded", timeout=60000)
+                idle(int(job.get("wait") or 8))
+                if job.get("click"):
+                    for t in (job["click"],):
+                        try:
+                            loc = pg.get_by_text(t, exact=True)
+                            for i in range(min(loc.count(), 4)):
+                                el = loc.nth(i)
+                                if el.is_visible():
+                                    el.click(timeout=8000)
+                                    break
+                        except Exception:
+                            pass
+                    idle(5)
+                frames = []
+                for f in pg.frames:
+                    item = {"url": (f.url or "")[:140]}
+                    try:
+                        item["text"] = ((f.inner_text("body", timeout=4000) or "").replace("\n", " "))[:300]
+                    except Exception as e:
+                        item["text"] = "ERR %s" % str(e)[:50]
+                    try:
+                        item["buttons"] = [(el.inner_text() or "").strip()[:16]
+                                           for el in f.locator("button").all()[:15] if el.is_visible()]
+                    except Exception:
+                        pass
+                    frames.append(item)
+                res = {"ok": True, "url": safe_url(pg), "frames": frames,
+                       "text": ((pg.inner_text("body") or "").replace("\n", " "))[:600]}
+                PAGES["probe"] = pg
+            except Exception as e:
+                res = {"ok": False, "error": str(e)[:200]}
+            with JOB_CV:
+                job["result"] = res
+                job["done"] = True
+                JOB_CV.notify_all()
+            continue
         if job.get("kind") == "practice":
             BUSY = True
             try:
@@ -317,10 +378,25 @@ def pump_jobs():
                 job["done"] = True
                 JOB_CV.notify_all()
             continue
+        if job.get("kind") == "aidevlist":
+            BUSY = True
+            try:
+                rows, matched = _aidev_scan()
+                out = {"ok": True, "pool": len(rows), "matched": [r["id"] for r in matched]}
+            except Exception as e:
+                out = {"ok": False, "error": str(e)[:200]}
+            finally:
+                BUSY = False
+            with JOB_CV:
+                job["result"] = out
+                job["done"] = True
+                JOB_CV.notify_all()
+            continue
         if job.get("kind") == "aidev":
             BUSY = True
             try:
-                ok1 = ai_native_case_daily()
+                ok1 = ai_native_case_daily(force=bool(job.get("force")),
+                                           case_id=job.get("case") or "")
                 ok2 = ai_native_issue_weekly()
                 try:
                     refresh_summary()
@@ -1863,18 +1939,392 @@ def gitcode_post(path, body):
         return {"__error": str(e)[:120]}
 
 
-def ai_native_case_daily():
-    """体验AI云原生实践案例 30 分/天：真打开一个带【开始实践】的案例，停留满 30 秒再点按钮。"""
-    log("AI云原生案例：查今日任务状态")
+# ---------- AI 云原生案例：按「技术选型」筛选 ----------
+# 平台把 60 个案例按「技术选型」分组，选型不匹配的案例点进去会「继续不下去」
+# （例如只给「开始实践」的案例进不了空间，只给空间入口的案例没有测试按钮）。
+# 这里按用户指定的两组选型过滤：
+#   1) 华为云 AI 开发者空间（体验版）—— 云端开发环境 + 内置码道 WebUI / AI Shell，3 小时自动销毁
+#   2) 华为云码道（CodeArts）代码智能体 —— 内置 WebUI，自然语言提示词驱动开发
+AIDEV_TECH = tuple(x.strip() for x in (os.getenv("AIDEV_TECH", "devspace,codearts") or "").split(",") if x.strip())
+AIDEV_TECH_MODE = (os.getenv("AIDEV_TECH_MODE", "all") or "all").strip().lower()   # all | any | off
+AIDEV_TECH_DEEP = os.getenv("AIDEV_TECH_DEEP", "1") == "1"
+AIDEV_WAIT_MIN = int(os.getenv("AIDEV_WAIT_MIN", "20") or 20)
+AIDEV_TECH_RULES = {
+    "devspace": (r"AI\s*开发者空间", r"AI\s*DevSpace"),
+    "codearts": (r"码道", r"CodeArts"),
+    "aishell": (r"AI\s*Shell",),
+}
+AIDEV_TECH_LABEL = {
+    "devspace": "华为云 AI 开发者空间（体验版）",
+    "codearts": "华为云码道（CodeArts）代码智能体",
+    "aishell": "AI Shell",
+}
+AIDEV_TECH_CACHE = DATA / "aidev_techs.json"
+AIDEV_STATE = DATA / "aidev_case.json"
+AIDEV_CONF = DATA / "aidev_conf.json"
+# 「动作做完了但平台还没记账」的任务：给 60 分钟宽限，别在日任务汇总里直接判失败
+PENDING = {}
+
+
+def pending_set(tag, title, minutes=60):
+    now = time.time()
+    PENDING[tag] = {"start": now, "until": now + minutes * 60, "title": title,
+                    "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    log("「%s」动作已完成，等平台记账（最多 %d 分钟，保活时复查）" % (title, minutes))
+
+
+def pending_check():
+    """保活时复查待确认任务：到账就收工，超时仍没到才告警。"""
+    for tag in list(PENDING.keys()):
+        it = PENDING[tag]
+        try:
+            if _grow_done(tag):
+                log("✅ 「%s」已到账（动作后 %d 秒）"
+                    % (it["title"], int(time.time() - it.get("start", time.time()))))
+                PENDING.pop(tag, None)
+                continue
+        except AuthExpired:
+            raise
+        except Exception as e:
+            log("复查「%s」失败：%s" % (it["title"], str(e)[:70]))
+        if time.time() > it["until"]:
+            notify("daily", "「%s」动作做完 60 分钟仍未记账，明天会换案例重试" % it["title"],
+                   once_key="pending-" + tag)
+            PENDING.pop(tag, None)
+
+
+def _aidev_conf():
+    """控制台可改的选型配置（落 data/aidev_conf.json），没配就用环境变量默认值。"""
+    tech = [x for x in AIDEV_TECH if x in AIDEV_TECH_RULES]
+    mode = AIDEV_TECH_MODE if AIDEV_TECH_MODE in ("all", "any", "off") else "all"
+    wait = AIDEV_WAIT_MIN
     try:
-        hit = _grow_task("ai_native_daily_case")
-        if hit and hit.get("is_finish"):
-            log("体验AI云原生实践案例 今日已完成，跳过")
-            return True
+        d = json.loads(AIDEV_CONF.read_text())
+        if isinstance(d.get("tech"), list):
+            tech = [str(x) for x in d["tech"] if str(x) in AIDEV_TECH_RULES]
+        if d.get("mode") in ("all", "any", "off"):
+            mode = d["mode"]
+        if d.get("wait_min"):
+            wait = max(1, min(60, int(d["wait_min"])))
+    except Exception:
+        pass
+    return {"tech": tech, "mode": mode, "wait_min": wait}
+
+
+def _aidev_conf_save(d):
+    cur = _aidev_conf()
+    if isinstance(d.get("tech"), list):
+        cur["tech"] = [str(x) for x in d["tech"] if str(x) in AIDEV_TECH_RULES]
+    if d.get("mode") in ("all", "any", "off"):
+        cur["mode"] = d["mode"]
+    if d.get("wait_min"):
+        try:
+            cur["wait_min"] = max(1, min(60, int(d["wait_min"])))
+        except Exception:
+            pass
+    try:
+        AIDEV_CONF.write_text(json.dumps(cur, ensure_ascii=False, indent=1))
+    except Exception as e:
+        log("写选型配置失败：%s" % str(e)[:80])
+    return cur
+
+
+def _aidev_tech_text(it):
+    parts = [it.get("title") or "", it.get("description") or "", it.get("scenario") or ""]
+    for k in ("cloud_services", "tags", "llm_models"):
+        parts += [str(x) for x in (it.get(k) or [])]
+    return " ".join(parts)
+
+
+def _aidev_deep_cache():
+    try:
+        d = json.loads(AIDEV_TECH_CACHE.read_text())
+        if time.time() - float(d.get("at") or 0) < 7 * 86400:
+            return d.get("cases") or {}
+    except Exception:
+        pass
+    return {}
+
+
+def _aidev_deep_save(cases):
+    try:
+        AIDEV_TECH_CACHE.write_text(json.dumps({"at": time.time(), "cases": cases},
+                                               ensure_ascii=False, indent=1))
+    except Exception:
+        pass
+
+
+def _aidev_deep_techs(pid, cache):
+    """「实验说明」里的《技术选型》段落才是权威 —— 云服务标签是概括，命名也不统一。"""
+    if not pid:
+        return set()
+    if pid in cache:
+        return set(cache[pid])
+    ts = set()
+    try:
+        page = aidev_page()
+        d = aidev_json(page, AIDEV_API + "/practices/" + pid).get("data") or {}
+        c = d.get("content") or {}
+        if isinstance(c, str):
+            c = json.loads(c)
+        md = c.get("experiment_guide_md") or c.get("experiment_manual_md") or ""
+        m = re.search(r"#+\s*技术选型(.{0,1200})", md, re.S)
+        blob = (m.group(1) if m else md[:1500])
+        for k, pats in AIDEV_TECH_RULES.items():
+            if any(re.search(p, blob, re.I) for p in pats):
+                ts.add(k)
+        cache[pid] = sorted(ts)
     except AuthExpired:
         raise
     except Exception as e:
-        log("查案例任务失败：%s" % e)
+        log("读案例 %s 的技术选型失败：%s" % (pid, str(e)[:80]))
+    return ts
+
+
+def _aidev_techs(it, cache=None):
+    blob = _aidev_tech_text(it)
+    out = {k for k, pats in AIDEV_TECH_RULES.items() if any(re.search(p, blob, re.I) for p in pats)}
+    if AIDEV_TECH_DEEP:
+        out |= _aidev_deep_techs(it.get("id"), _aidev_deep_cache() if cache is None else cache)
+    return out
+
+
+def _aidev_match(techs, conf=None):
+    conf = conf or _aidev_conf()
+    want = set(conf["tech"]) if conf["mode"] != "off" else set()
+    if not want:
+        return True
+    if conf["mode"] == "all":
+        return want <= set(techs)
+    return bool(want & set(techs))
+
+
+def _aidev_rows(items):
+    """把案例广场的列表按「技术选型」打标 —— 这一步不点任何按钮、不进任何环境。"""
+    cache = _aidev_deep_cache()
+    rows = []
+    for it in items:
+        if it.get("status") != "published":
+            continue
+        if not (it.get("start_button_enabled") or it.get("devspace_button_enabled")):
+            continue
+        rows.append({"id": it.get("id") or "", "title": it.get("title") or "",
+                     "techs": sorted(_aidev_techs(it, cache)),
+                     "dev": bool(it.get("devspace_button_enabled")),
+                     "start": bool(it.get("start_button_enabled")),
+                     "scenario": it.get("scenario") or ""})
+    if AIDEV_TECH_DEEP:
+        _aidev_deep_save(cache)
+    return rows
+
+
+def _aidev_save_rows(rows, matched, pick_id=None):
+    try:
+        st = json.loads(AIDEV_STATE.read_text())
+    except Exception:
+        st = {}
+    st["rows"] = rows
+    st["matched"] = [r["id"] for r in matched]
+    st["scanned_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    if pick_id:
+        used = [x for x in (st.get("used") or []) if isinstance(x, str)]
+        st["last"] = pick_id
+        st["last_at"] = st["scanned_at"]
+        st["used"] = (used + [pick_id])[-14:]
+    try:
+        AIDEV_STATE.write_text(json.dumps(st, ensure_ascii=False, indent=1))
+    except Exception as e:
+        log("写选型状态失败：%s" % str(e)[:80])
+
+
+def _aidev_scan():
+    """只分类、不做任务 —— 控制台「刷新筛选」和 /api/aidev 用。"""
+    page = aidev_page()
+    try:
+        j = aidev_json(page, AIDEV_API + "/practices?page=1&page_size=100")
+        items = ((j.get("data") or {}).get("items")) or []
+    except Exception as e:
+        log("拉实践案例列表失败：%s" % str(e)[:90])
+        return [], []
+    rows = _aidev_rows(items)
+    matched = [r for r in rows if _aidev_match(r["techs"])]
+    _aidev_save_rows(rows, matched)
+    return rows, matched
+
+
+def _aidev_pick(items, force_id=""):
+    """挑一个「能继续做下去」的案例。
+
+    优先级：命中选型 → 需要进体验版空间的（选型不匹配就真做不下去的那批）→ 最近没做过的。
+    """
+    rows = _aidev_rows(items)
+    matched = [r for r in rows if _aidev_match(r["techs"])]
+    pick = None
+    if force_id:
+        pick = next((r for r in rows if r["id"] == force_id), None)
+        if pick is not None and pick not in matched:
+            log("指定案例 %s 不在当前选型命中列表里，按指定执行" % force_id)
+    if pick is None:
+        if not matched:
+            _aidev_save_rows(rows, matched)
+            return None, rows, matched
+        try:
+            st = json.loads(AIDEV_STATE.read_text())
+        except Exception:
+            st = {}
+        used = [x for x in (st.get("used") or []) if isinstance(x, str)][-7:]
+        cand = [r for r in matched if r["id"] not in used] or matched
+        cand.sort(key=lambda r: (not r["dev"], r["id"] in used))
+        pick = cand[0]
+    _aidev_save_rows(rows, matched, pick["id"])
+    return pick, rows, matched
+
+
+def _case_dwell(page, seconds=32):
+    """服务端按前台停留时长记账 —— 页面必须在可见状态真停留，别偷偷切后台。"""
+    try:
+        page.bring_to_front()
+    except Exception:
+        pass
+    end = time.time() + seconds
+    while time.time() < end:
+        idle(1)
+        try:
+            if page.evaluate("() => document.visibilityState") != "visible":
+                page.bring_to_front()
+        except Exception:
+            pass
+
+
+def _devspace_wait(page, timeout=None):
+    """等 AI 开发者空间（体验版）的码道 WebUI 起来。
+
+    实测坑：进 devstation 会弹「临时凭据 / 同意」，不点它工作台永远不加载；
+    体验版容器每次进入都新建，开机 20 秒到 20 分钟不等，期间必须保活。
+    """
+    timeout = timeout or int(_aidev_conf()["wait_min"]) * 60
+    end = time.time() + timeout
+    urls = []
+    while time.time() < end:
+        for t in ("同意", "确定", "我已知晓", "同意并继续", "立即体验", "进入工作台"):
+            try:
+                loc = page.get_by_text(t, exact=True)
+                for i in range(min(loc.count(), 3)):
+                    el = loc.nth(i)
+                    if el.is_visible():
+                        el.click(timeout=3000)
+                        log("已点「%s」" % t)
+                        break
+            except Exception:
+                pass
+        urls = []
+        for f in page.frames:
+            u = f.url or ""
+            if not u or u.startswith("about:"):
+                continue
+            urls.append(u[:70])
+            if "workspace.developer.huaweicloud.com" in u or "codearts" in u or "snap" in u:
+                try:
+                    txt = f.inner_text("body", timeout=4000) or ""
+                except Exception:
+                    continue
+                flat = txt.replace("\n", " ")
+                # 光有正文不算就绪：要看到工作台骨架（AGENTS / 新建会话 / AI Shell），
+                # 否则会在加载骨架屏上就判成功，进去还得干等。
+                if len(flat.strip()) > 20 and any(
+                        k in flat for k in ("AGENTS", "新建会话", "AI Shell", "AI对话")):
+                    agents = [a.strip() for a in re.findall(
+                        r"(AI Shell|鸿蒙开发实践中心|CodeArts WorkSwarm|DeepSeek Harness|WorkSwarm)", flat)]
+                    log("码道工作台就绪：%s（可用 Agent：%s）"
+                        % (u[:90], "、".join(dict.fromkeys(agents)) or "未解析到"))
+                    return {"ok": True, "frame": u, "text": flat[:200], "urls": urls,
+                            "agents": list(dict.fromkeys(agents))}
+        if time.time() - KEEPALIVE_HINT["t"] > 300:
+            KEEPALIVE_HINT["t"] = time.time()
+            try:
+                keepalive()
+            except Exception as e:
+                log("等开发者空间期间保活失败：%s" % str(e)[:80])
+        idle(3)
+    log("等 AI 开发者空间超时（%s 分钟；见到的 frame：%s）"
+        % (int(_aidev_conf()["wait_min"]), " | ".join(urls) or "无"))
+    return {"ok": False, "urls": urls}
+
+
+def _case_devspace(page, pick):
+    """需要进体验版空间才能继续的案例：真点进去，等码道 WebUI/AI Shell 起来。"""
+    dev = None
+    try:
+        with _CTX.expect_page(timeout=25000) as pgi:
+            page.locator(".devspace-button").first.click(timeout=12000)
+        dev = pgi.value
+    except Exception as e:
+        log("点【开始实践】没开出新标签页：%s" % str(e)[:90])
+        for p in _CTX.pages:
+            u = p.url or ""
+            if "devstation" in u or "workspace.developer" in u:
+                dev = p
+                break
+    if dev is None:
+        log("进不了 AI 开发者空间（没有新标签页）")
+        return False
+    PAGES["devspace"] = dev
+    try:
+        dev.wait_for_load_state("domcontentloaded", timeout=60000)
+    except Exception:
+        pass
+    try:
+        dev.bring_to_front()
+    except Exception:
+        pass
+    log("已进入 AI 开发者空间：%s" % safe_url(dev))
+    got = _devspace_wait(dev)
+    if not got.get("ok"):
+        notify("aidev", "AI 开发者空间 %s 分钟内没起来（案例 %s）"
+               % (int(_aidev_conf()["wait_min"]), pick["title"][:30]), once_key="aidev-space")
+        return False
+    log("✅ 案例环境就绪：%s（%s）" % (pick["title"][:40], got.get("frame", "")[:70]))
+    return True
+
+
+def _case_start(page, pick):
+    """只需点【开始实践】的案例：停留满 30 秒再点，服务端按点击 + 停留记账。"""
+    if page.locator(".devspace-button").count() and not page.locator(".start-button").count():
+        return _case_devspace(page, pick)
+    last = ""
+    for sel in (".start-button", '.el-button--primary:has-text("开始实践")',
+                'button:has-text("开始实践")'):
+        try:
+            loc = page.locator(sel).first
+            if not loc.count():
+                continue
+            if loc.get_attribute("disabled") is not None:
+                log("【开始实践】按钮 disabled（案例已下线），换下一个")
+                return False
+            loc.click(timeout=12000)
+            log("已点击【开始实践】(start-button)")
+            return True
+        except Exception as e:
+            last = str(e)[:80]
+    log("点不到【开始实践】：%s" % last)
+    return False
+
+
+def ai_native_case_daily(force=False, case_id=""):
+    """体验AI云原生实践案例 30 分/天：先按技术选型筛案例，再真进环境/真点开始。"""
+    conf = _aidev_conf()
+    log("AI云原生案例：技术选型筛选=%s（模式 %s，深度解析 %s）"
+        % ("+".join(conf["tech"]) or "不限", conf["mode"], AIDEV_TECH_DEEP))
+    if not force:
+        try:
+            hit = _grow_task("ai_native_daily_case")
+            if hit and hit.get("is_finish"):
+                log("体验AI云原生实践案例 今日已完成，跳过")
+                return True
+        except AuthExpired:
+            raise
+        except Exception as e:
+            log("查案例任务失败：%s" % e)
 
     page = aidev_page()
     page.bring_to_front()
@@ -1884,43 +2334,34 @@ def ai_native_case_daily():
     except Exception as e:
         log("拉实践案例列表失败：%s" % str(e)[:90])
         return False
-    cands = [it for it in items
-             if it.get("status") == "published" and it.get("start_button_enabled")]
-    if not cands:
-        log("没有找到带【开始实践】的案例")
+    pick, rows, matched = _aidev_pick(items, case_id)
+    log("选型筛选：案例池 %d，命中 %d 个（%s）"
+        % (len(rows), len(matched), ", ".join("%s[%s]" % (r["id"], "+".join(r["techs"]) or "-")
+                                              for r in matched[:6]) or "无"))
+    if pick is None:
+        log("没有符合选型（%s）的案例，跳过；不改用其它选型" % ("+".join(conf["tech"]) or "不限"))
+        notify("aidev", "AI 云原生案例：没有符合技术选型（%s）的可做案例"
+               % ("+".join(conf["tech"]) or "不限"), once_key="aidev-tech")
         return False
-    pick = cands[int(time.strftime("%Y%m%d")) % len(cands)]
-    log("选中案例：%s（%s）" % (pick.get("title"), pick.get("id")))
+    log("选中案例：%s（%s，选型 %s，入口 %s）"
+        % (pick["title"][:40], pick["id"], "+".join(pick["techs"]) or "无",
+           "开发者空间" if pick["dev"] else "开始实践"))
 
     try:
-        page.goto("%s/practices/%s" % (AIDEV, pick.get("id")),
+        page.goto("%s/practices/%s" % (AIDEV, pick["id"]),
                   wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_selector(".start-button", timeout=40000, state="visible")
+        page.wait_for_selector(".start-button, .devspace-button", timeout=40000, state="visible")
     except Exception as e:
         log("打不开案例详情：%s" % str(e)[:90])
         return False
-
-    # 服务端按 dwell_ms 判 30 秒，页面必须在可见状态真停留
-    for _ in range(36):
-        idle(1)
-        try:
-            if page.evaluate("() => document.visibilityState") != "visible":
-                page.bring_to_front()
-        except Exception:
-            pass
-
-    try:
-        btn = page.locator(".start-button").first
-        if btn.get_attribute("disabled") is not None:
-            log("【开始实践】按钮不可用（该案例已下线），本轮放弃")
-            return False
-        btn.click(timeout=12000)
-        log("已点击【开始实践】")
-    except Exception as e:
-        log("点【开始实践】失败：%s" % str(e)[:90])
+    _case_dwell(page, 32)
+    ok = _case_devspace(page, pick) if pick["dev"] else _case_start(page, pick)
+    if not ok:
         return False
-
-    for i in range(9):
+    if force:
+        log("强制模式：不校验积分是否到账")
+        return True
+    for _ in range(12):
         idle(20)
         try:
             hit = _grow_task("ai_native_daily_case")
@@ -1929,8 +2370,8 @@ def ai_native_case_daily():
                 return True
         except Exception:
             pass
-    log("3 分钟内未确认案例任务到账（下轮保活继续查）")
-    return False
+    pending_set("ai_native_daily_case", "体验AI云原生实践案例", minutes=60)
+    return None
 
 
 HOA_ORG = os.getenv("HOA_ORG", "agent-best-practices")
@@ -2280,7 +2721,10 @@ def run_daily(today, force=False):
         done = [t.get("title") for t in (grow_tasks().get("records") or []) if t.get("is_finish")]
         log("成长中心已完成 %d 项" % len(done))
         refresh_summary()
-        left = [t.get("title") for t in (STATE.get("tasks") or []) if not t.get("done")]
+        left = [t.get("title") for t in (STATE.get("tasks") or [])
+                if not t.get("done") and t.get("tag") not in PENDING]
+        if PENDING:
+            log("待平台记账：%s（保活时复查）" % "、".join(v["title"] for v in PENDING.values()))
         if left:
             notify("daily", "日任务跑完，仍未完成：%s（%s 分）" % ("、".join(left), STATE.get("points")),
                    once_key="daily-left-" + today)
@@ -2338,6 +2782,12 @@ def keepalive():
             log("cookie 滑动续期：%d 个（expires → +30 天）" % n)
     cookie_watch()
     dump_cookies(_CTX)
+    try:
+        pending_check()
+    except AuthExpired:
+        raise
+    except Exception as e:
+        log("复查待确认任务异常：%s" % str(e)[:80])
     delta = ""
     if changed and isinstance(pts, int) and isinstance(old, int):
         delta = "（%+d）" % (pts - old)
@@ -2411,6 +2861,27 @@ label.chk{display:flex;align-items:center;gap:6px;color:var(--fg);font-size:13px
   </div>
   <div class=muted>不启用也能正常跑，Issue 内容用内置模板。启用后会把「关联案例的标题与简介」发给所配置的模型，生成一条更具体的建议。</div>
 </div>
+<div class=card><h2>AI 案例技术选型筛选</h2>
+  <div class=airow>
+    <label class=chk><input type=checkbox data-tech=devspace> 华为云 AI 开发者空间（体验版）</label>
+    <label class=chk><input type=checkbox data-tech=codearts> 码道（CodeArts）代码智能体</label>
+    <label class=chk><input type=checkbox data-tech=aishell> AI Shell</label>
+  </div>
+  <div class=airow>
+    <label>匹配方式</label>
+    <select id=tech_mode class=inp style="max-width:170px">
+      <option value=all>全部命中</option><option value=any>命中其一</option><option value=off>不筛选</option>
+    </select>
+    <label>等环境</label><input id=tech_wait type=number min=1 max=60 class=inp style="max-width:80px"><span class=muted>分钟</span>
+    <button id=tech_save>保存筛选</button>
+    <button class=ghost id=tech_scan>刷新筛选</button>
+    <button class=ghost id=tech_run>跑一次（强制）</button>
+    <span class=muted id=tech_meta></span>
+  </div>
+  <div class=muted id=tech_cfg style="margin:6px 0 8px">读取中…</div>
+  <table id=techtab><thead><tr><th>案例</th><th>技术选型</th><th>入口</th><th>状态</th></tr></thead><tbody></tbody></table>
+  <div class=muted>选型取自「实验说明 · 技术选型」段落（与页面上的说明一致）。命中「开发者空间」的案例只有进体验版空间才能继续，程序会真的进去等码道 WebUI 就绪；只需要点【开始实践】的案例仍按停留 30 秒 + 点击处理。没有命中项就不做，也不会偷偷换成别的选型。</div>
+</div>
 <div class=card><h2>运行日志</h2><pre id=log></pre></div>
 <div class=muted id=foot></div>
 </div>
@@ -2433,9 +2904,10 @@ function load(){
     $('#alerts').innerHTML=(d.alerts||[]).slice(0,3).map(function(a){
       return '<div class=alert><b>'+esc(a.kind)+'</b> '+esc(a.text)+' <span class=muted>'+esc(a.at)+'</span></div>'}).join('');
     var rows=(d.tasks||[]).map(function(t){
+      var pend=(d.pending||[]).indexOf(t.tag)>=0;
       return '<tr><td class=wait>'+esc(t.src)+'</td><td>'+esc(t.title)+'</td><td>'+esc(t.points)+
-             '</td><td class=wait>'+esc(t.cycle)+'</td><td class="'+(t.done?'yes':'no')+'">'+
-             (t.done?'已完成':'未完成')+'</td></tr>'}).join('');
+             '</td><td class=wait>'+esc(t.cycle)+'</td><td class="'+(t.done?'yes':(pend?'':'no'))+'">'+
+             (t.done?'已完成':(pend?'待记账（动作已完成，等平台核对）':'未完成'))+'</td></tr>'}).join('');
     $('#tasks tbody').innerHTML = rows || '<tr><td colspan=5 class=wait>还没拿到任务数据</td></tr>';
     $('#tmeta').textContent = s.error ? ('汇总失败：'+s.error) : (s.at ? ('数据时间 '+s.at) : '');
     $('#log').textContent=(d.log||[]).join('\\n');
@@ -2443,6 +2915,37 @@ function load(){
     $('#vnc').href=location.origin+'/vnc.html?autoconnect=1&resize=scale';
   }).catch(function(e){ $('#stx').textContent='面板连不上容器'; });
 }
+var TECH_LABEL={devspace:'AI 开发者空间（体验版）',codearts:'码道（CodeArts）',aishell:'AI Shell'};
+function loadTech(){
+  fetch('/api/aidev',{cache:'no-store'}).then(function(r){return r.json()}).then(function(d){
+    var want=[]; (d.tech||[]).forEach(function(k){
+      var box=document.querySelector('[data-tech="'+k+'"]'); if(box){box.checked=true; want.push(TECH_LABEL[k]||k)}
+    });
+    document.querySelectorAll('[data-tech]').forEach(function(b){
+      if((d.tech||[]).indexOf(b.getAttribute('data-tech'))<0) b.checked=false });
+    $('#tech_mode').value=d.mode||'all';
+    $('#tech_wait').value=d.wait_min||20;
+    $('#tech_cfg').textContent='当前筛选：'+(want.join(' + ')||'不限')+'（'+({all:'全部命中',any:'命中其一',off:'不筛选'}[d.mode]||d.mode)+
+      '）· 案例池 '+(d.cases||[]).length+'，命中 '+(d.matched||[]).length+' 个 · 等环境上限 '+(d.wait_min||20)+' 分钟'+
+      (d.scanned_at?(' · 扫描于 '+d.scanned_at):'');
+    var rows=(d.cases||[]).map(function(c){
+      var hit=(d.matched||[]).indexOf(c.id)>=0;
+      return '<tr><td>'+esc((c.title||'').slice(0,34))+'<span class=muted> '+esc(c.id)+'</span></td><td class=wait>'+
+        esc((c.techs||[]).join(' + ')||'—')+'</td><td class=wait>'+(c.dev?'开发者空间':'开始实践')+
+        '</td><td class="'+(hit?'yes':'no')+'">'+(c.id===d.last?'上次选中':(hit?'可选':'跳过'))+'</td></tr>'}).join('');
+    $('#techtab tbody').innerHTML=rows||'<tr><td colspan=4 class=wait>还没扫描过，点「刷新筛选」</td></tr>';
+    $('#tech_meta').textContent=d.last?('上次选中 '+d.last+(d.last_at?(' @ '+d.last_at):'')):'';
+  }).catch(function(){});
+}
+$('#tech_save').onclick=function(){
+  var tech=[]; document.querySelectorAll('[data-tech]').forEach(function(b){ if(b.checked) tech.push(b.getAttribute('data-tech')) });
+  fetch('/api/aidev',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({tech:tech,mode:$('#tech_mode').value,wait_min:parseInt($('#tech_wait').value,10)||20})})
+    .then(function(r){return r.json()}).then(function(){ loadTech() });
+};
+$('#tech_scan').onclick=function(){ fetch('/aidev?list=1',{method:'POST'}).then(function(){ setTimeout(loadTech,3000) }) };
+$('#tech_run').onclick=function(){ fetch('/aidev?force=1',{method:'POST'}).then(function(){ loadTech(); load() }) };
+loadTech();
 function post(p){
   fetch(p,{method:'POST'}).then(function(r){return r.json()}).then(function(j){
     if(j && j.queued===false){ alert(j.reason||'已被拒绝') } else { load() }
@@ -2577,11 +3080,64 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps(self._eval(q.get("t", ["harm"])[0], q.get("js", [""])[0]),
                                   ensure_ascii=False, default=str))
             return
+        if self.path.startswith("/api/aidev"):
+            try:
+                st = json.loads(AIDEV_STATE.read_text())
+            except Exception:
+                st = {}
+            conf = _aidev_conf()
+            self._send(json.dumps({
+                "tech": conf["tech"], "mode": conf["mode"], "deep": AIDEV_TECH_DEEP,
+                "wait_min": conf["wait_min"],
+                "all_techs": list(AIDEV_TECH_RULES.keys()),
+                "labels": AIDEV_TECH_LABEL,
+                "last": st.get("last"), "last_at": st.get("last_at"),
+                "used": st.get("used") or [], "matched": st.get("matched") or [],
+                "cases": st.get("rows") or [], "scanned_at": st.get("scanned_at"),
+                "cache_size": len(_aidev_deep_cache()),
+            }, ensure_ascii=False))
+            return
         if self.path.startswith("/api/ai"):
             cfg = ai_config()
             self._send(json.dumps({"enabled": bool(cfg.get("enabled")), "base": cfg.get("base") or "",
                                    "model": cfg.get("model") or "", "has_key": bool(cfg.get("key")),
                                    "last": AI_LAST}, ensure_ascii=False))
+            return
+        if self.path.startswith("/click"):
+            if os.getenv("BOX_DEBUG", "0") != "1":
+                self._send('{"ok":false,"error":"BOX_DEBUG=0"}')
+                return
+            q = parse_qs(urlparse(self.path).query)
+            job = {"kind": "click", "tab": q.get("t", ["aidev"])[0],
+                   "sel": q.get("sel", [".start-button"])[0],
+                   "result": None, "done": False}
+            with JOB_CV:
+                JOBS.append(job)
+                JOB_CV.notify_all()
+            end = time.time() + 90
+            with JOB_CV:
+                while not job["done"] and time.time() < end:
+                    JOB_CV.wait(0.5)
+            self._send(json.dumps(job["result"] or {"ok": False, "error": "超时/主循环忙"},
+                                  ensure_ascii=False, default=str))
+            return
+        if self.path.startswith("/probe"):
+            if os.getenv("BOX_DEBUG", "0") != "1":
+                self._send('{"ok":false,"error":"BOX_DEBUG=0"}')
+                return
+            q = parse_qs(urlparse(self.path).query)
+            job = {"kind": "probe", "url": q.get("url", [""])[0], "click": q.get("click", [""])[0],
+                   "wait": int(q.get("wait", ["8"])[0] or 8),
+                   "result": None, "done": False}
+            with JOB_CV:
+                JOBS.append(job)
+                JOB_CV.notify_all()
+            end = time.time() + 180
+            with JOB_CV:
+                while not job["done"] and time.time() < end:
+                    JOB_CV.wait(0.5)
+            self._send(json.dumps(job["result"] or {"ok": False, "error": "超时/主循环忙"},
+                                  ensure_ascii=False, default=str))
             return
         if self.path.startswith("/api/summary"):
             self._send(json.dumps({
@@ -2589,6 +3145,7 @@ class Handler(BaseHTTPRequestHandler):
                 "points": STATE.get("points"), "last": STATE.get("last"),
                 "practice": STATE.get("practice"), "star": STATE.get("star"),
                 "summary": STATE.get("summary") or {}, "tasks": STATE.get("tasks") or [],
+                "pending": list(PENDING.keys()),
                 "alerts": STATE.get("alerts") or [], "log": STATE.get("log") or [],
                 "vnc_port": VNC_PORT,
             }, ensure_ascii=False))
@@ -2613,6 +3170,19 @@ class Handler(BaseHTTPRequestHandler):
             self._proxy_http()
 
     def do_POST(self):
+        if self.path.startswith("/api/aidev"):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b"{}"
+            try:
+                data = json.loads(raw or b"{}")
+                if not isinstance(data, dict):
+                    data = {}
+            except Exception:
+                data = {}
+            conf = _aidev_conf_save(data)
+            self._send(json.dumps({"ok": True, "tech": conf["tech"], "mode": conf["mode"],
+                                   "wait_min": conf["wait_min"]}, ensure_ascii=False))
+            return
         if self.path.startswith("/api/ai"):
             n = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(n) if n else b"{}"
@@ -2647,10 +3217,18 @@ class Handler(BaseHTTPRequestHandler):
                                    "kind": ALERT_KIND}, ensure_ascii=False))
             return
         if self.path.startswith("/aidev"):
+            q = parse_qs(urlparse(self.path).query)
+            force = q.get("force", ["0"])[0] in ("1", "true", "yes")
+            case = q.get("case", [""])[0]
+            only_list = q.get("list", ["0"])[0] in ("1", "true", "yes")
             with JOB_CV:
-                JOBS.append({"kind": "aidev", "result": None, "done": False})
+                JOBS.append({"kind": "aidevlist" if only_list else "aidev",
+                             "force": force, "case": case, "result": None, "done": False})
                 JOB_CV.notify_all()
-            self._send('{"queued":true,"note":"会真打开案例详情停留 30 秒并点【开始实践】；Issue 走 GitCode 接口"}')
+            self._send(json.dumps({"queued": True, "force": force, "case": case,
+                                   "tech": list(AIDEV_TECH), "mode": AIDEV_TECH_MODE,
+                                   "note": "按技术选型筛选后真进环境/真点开始；Issue 走 GitCode 接口"},
+                                  ensure_ascii=False))
             return
         if self.path.startswith("/frames"):
             if os.getenv("BOX_DEBUG", "0") != "1":

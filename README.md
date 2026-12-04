@@ -38,7 +38,7 @@ docker compose up -d        # 直接拉取已发布镜像
 ### 方式二：docker pull + docker run
 
 ```bash
-docker pull q807738511/growhelper:0.3.1
+docker pull q807738511/growhelper:0.3.2
 
 mkdir -p ~/growhelper/data && cd ~/growhelper
 
@@ -49,10 +49,10 @@ docker run -d --name growhelper \
   -e VNC_PASS=changeme \
   -e TZ=Asia/Shanghai \
   -v "$PWD/data:/app/data" \
-  q807738511/growhelper:0.3.1
+  q807738511/growhelper:0.3.2
 ```
 
-镜像标签：`0.3.1` 固定版本，`latest` 跟随最新发布。
+镜像标签：`0.3.2` 固定版本，`latest` 跟随最新发布。
 
 ## 首次登录（必读流程）
 
@@ -86,6 +86,11 @@ HTTP 接口：
 GET  /api/summary      # 状态、积分、任务明细
 GET  /status           # 精简状态
 POST /run              # 立即跑一次日任务
+POST /aidev            # 只跑 AI 云原生两项（`?force=1` 不校验到账；`?case=p_xxx` 指定案例）
+GET  /api/aidev        # 技术选型筛选预览：配置、命中列表、上次选中
+POST /api/aidev        # 保存筛选（{"tech":["devspace","codearts"],"mode":"all","wait_min":20}）
+GET  /probe?url=       # 调试：新开一个标签页并 dump iframe（需 BOX_DEBUG=1）
+GET  /click?t=&sel=    # 调试：在指定标签页按选择器点一下（需 BOX_DEBUG=1）
 POST /weekly           # 只跑两项每周任务（Agent 实践中心 Star + Issue）
 POST /practice         # 只跑云端实践（体验版建项目，约 3–25 分钟）
 POST /relogin          # 重新登录
@@ -121,7 +126,9 @@ POST /alert-test       # 发一条测试告警
 - **体验 AI DevSpace**：记账点是任务页「前往 AI DevSpace 实践」按钮自带的埋点请求，进沙箱本身不记分、还白烧核时。程序只访问任务页并点一下按钮。
 - **Star 类任务**：只认「今天新增的 star」。对已经 Star 过的仓再点是空操作，所以每天挑一个没 Star 过的仓；候选仓用完时按「取消再 Star」处理。
 - **浏览案例**：前端校验页面可见性与心跳间隔，程序是真的把页面在前台打开 20–30 秒（`document.visibilityState === 'visible'`），不伪造心跳。
-- **体验 AI 云原生实践案例**：案例详情页要在前台停留满 30 秒，再点【开始实践】；按钮的埋点请求本身登记 `interaction_id` 与 `dwell_ms`，所以程序是真的打开页面、真的停留、真的点按钮，不伪造时长。
+- **体验 AI 云原生实践案例**：案例详情页要在前台停留满 30 秒，再点【开始实践】；按钮的埋点请求本身登记 `interaction_id` 与 `dwell_ms`，所以程序是真的打开页面、真的停留、真的点按钮，不伪造时长。选案例前会先按**技术选型**筛选（见下），只做选型匹配、点进去能继续的那批。
+- **待记账不算失败**：平台按动作异步记账（`practice-starts` 上报后由后台核算），动作成功但当场查不到积分时，会进「待记账」并在保活里复查 60 分钟，到账记 ✅，超时才告警。
+- **技术选型筛选**：案例广场里 60 个案例的「实验说明 · 技术选型」段落写法不一，有的只需点【开始实践】就能记账，有的必须进「AI 开发者空间（体验版）」才能继续。程序按 `AIDEV_TECH` 里声明的选型过滤（默认 `devspace,codearts`，即 `华为云 AI 开发者空间（体验版）` + `华为云码道（CodeArts）代码智能体`），命中「开发者空间」的案例会真的点进体验版空间、等码道 WebUI 起来（`AIDEV_WAIT_MIN` 分钟），不再出现「填了按钮没反应 / 点进去继续不下去」。没有命中就不做，也不会偷偷换选型。
 - **给 AI 云原生开发实践中心提 Issue**：该站要求先绑定 GitCode（一次性 OAuth），未绑定时不提也不给分；绑定后每周提交一条 Issue，标题≥3 字、正文≥5 字即计入。
 - **云端实践**：强制走体验版（免费、秒级、不耗核时）。选不到体验版就硬失败并告警，**不会**悄悄切到按核时计费的持久化版。
 
@@ -144,6 +151,10 @@ POST /alert-test       # 发一条测试告警
 | `BOX_DEBUG` | `0` | 打开 `/eval` 与调试端点 |
 | `DO_AIDEV` | `1` | 是否做 AI 云原生实践中心的两项任务 |
 | `AIDEV_ISSUE_REPO` | `Lingxi-HandsOn/PracticeHub` | 提 Issue 的目标仓 |
+| `AIDEV_TECH` | `devspace,codearts` | 案例技术选型筛选，逗号分隔，可选 `devspace`（AI 开发者空间体验版）/ `codearts`（码道 CodeArts 代码智能体）/ `aishell`（AI Shell） |
+| `AIDEV_TECH_MODE` | `all` | `all` 要求全部命中，`any` 命中其一即可，`off` 不筛选 |
+| `AIDEV_TECH_DEEP` | `1` | 是否解析「实验说明 · 技术选型」段落（比云服务标签准，结果缓存 7 天） |
+| `AIDEV_WAIT_MIN` | `20` | 等体验版空间码道 WebUI 的上限（分钟） |
 | `ALERT_KIND` | `json` | `onebot` / `wecom` / `feishu` / `serverchan` / `bark` / `ntfy` / `json` |
 | `ALERT_WEBHOOK` | 空 | webhook 地址（除 OneBot 外都走它） |
 | `ONEBOT_BASE` / `ONEBOT_TOKEN` / `ONEBOT_TARGET` / `ONEBOT_TYPE` | 空 | OneBot v11 HTTP 推送 |
@@ -246,6 +257,6 @@ data/                      运行期数据（cookie / 报告 / 告警 / 日任�
 
 ## 版本与变更
 
-当前版本 `0.3.1`。每个版本改了什么、修的问题是什么原因，见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 `0.3.2`。每个版本改了什么、修的问题是什么原因，见 [CHANGELOG.md](CHANGELOG.md)。
 
 镜像：[`q807738511/growhelper`](https://hub.docker.com/r/q807738511/growhelper) · 源码：[Gitea](https://git.enged.top/enged/growhelper) · 许可证：[MIT](LICENSE)
