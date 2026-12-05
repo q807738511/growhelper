@@ -38,7 +38,7 @@ PRACTICE_PAGE = HARMONY + "cloud/version-select"
 HANDS_ON = "https://hands-on-agent.developer.huaweicloud.com/#tasks"
 BASE = "https://grow-dataset.developer.huaweicloud.com/api/v1/hdgrowservice"
 
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 PORT = int(os.getenv("BOX_PORT", "8799"))
 VNC_PORT = os.getenv("VNC_PORT", "8898")
 # noVNC/websockify 只在容器内监听（host 网络下绑 127.0.0.1 = 仅本机可达），对外统一走 BOX_PORT
@@ -57,6 +57,11 @@ ONEBOT_BASE = os.getenv("ONEBOT_BASE", "").strip().rstrip("/")
 ONEBOT_TOKEN = os.getenv("ONEBOT_TOKEN", "").strip()
 ONEBOT_TARGET = os.getenv("ONEBOT_TARGET", "").strip()
 ONEBOT_TYPE = os.getenv("ONEBOT_TYPE", "private").strip().lower()   # private | group
+# 控制台「系统管理 → 告警推送」保存的配置，落 data/alert_config.json；env 只做初始默认值
+ALERT_FILE = DATA / "alert_config.json"
+ALERT_ENV = {"kind": ALERT_KIND, "webhook": ALERT_WEBHOOK, "base": ONEBOT_BASE,
+             "token": ONEBOT_TOKEN, "target": ONEBOT_TARGET, "type": ONEBOT_TYPE}
+ALERT_KINDS = ("onebot", "wecom", "feishu", "serverchan", "bark", "ntfy", "json", "off")
 GITCODE_TOKEN = os.getenv("GITCODE_TOKEN", "").strip()
 SUMMARY_MIN = int(os.getenv("SUMMARY_MIN", "10"))
 COOKIE_REFRESH_MIN = int(os.getenv("COOKIE_REFRESH_MIN", "10"))
@@ -133,6 +138,81 @@ def log(msg):
     print(line, flush=True)
 
 
+KIND_LABEL = {"onebot": "OneBot（QQ）", "wecom": "企业微信机器人", "feishu": "飞书机器人",
+              "serverchan": "Server酱", "bark": "Bark（iOS）", "ntfy": "ntfy",
+              "json": "通用 Webhook", "off": "不推送"}
+
+
+def alert_config():
+    """env 做初始默认值，控制台保存的文件覆盖它（保存后立刻生效）。"""
+    cfg = dict(ALERT_ENV)
+    try:
+        disk = json.loads(ALERT_FILE.read_text())
+        if isinstance(disk, dict):
+            for k in list(cfg):
+                if k in disk and disk[k] not in (None, ""):
+                    cfg[k] = str(disk[k]).strip()
+    except Exception:
+        pass
+    cfg["kind"] = (cfg.get("kind") or "off").strip().lower()
+    if cfg["kind"] not in ALERT_KINDS:
+        cfg["kind"] = "off"
+    return cfg
+
+
+def _alert_apply(cfg):
+    global ALERT_KIND, ALERT_WEBHOOK, ONEBOT_BASE, ONEBOT_TOKEN, ONEBOT_TARGET, ONEBOT_TYPE
+    ALERT_KIND = (cfg.get("kind") or "off").strip().lower()
+    ALERT_WEBHOOK = str(cfg.get("webhook") or "").strip()
+    ONEBOT_BASE = str(cfg.get("base") or "").strip().rstrip("/")
+    ONEBOT_TOKEN = str(cfg.get("token") or "").strip()
+    ONEBOT_TARGET = str(cfg.get("target") or "").strip()
+    ONEBOT_TYPE = str(cfg.get("type") or "private").strip().lower() or "private"
+
+
+def alert_ready(cfg=None):
+    """这个渠道配全了没有 —— 决定 /api/alert 里的 configured 和未配置时是否告警。"""
+    cfg = cfg or alert_config()
+    if cfg["kind"] == "onebot":
+        return bool(cfg["base"] and cfg["target"])
+    if cfg["kind"] == "off":
+        return False
+    return bool(cfg["webhook"])
+
+
+def alert_view():
+    cfg = alert_config()
+    return {"kind": cfg["kind"], "label": KIND_LABEL.get(cfg["kind"], cfg["kind"]),
+            "webhook": cfg["webhook"], "base": cfg["base"], "target": cfg["target"],
+            "type": cfg["type"], "has_token": bool(cfg["token"]),
+            "configured": alert_ready(cfg), "kinds": list(ALERT_KINDS)}
+
+
+def alert_save(data):
+    """只覆盖传上来的键；token 留空表示不改，clear_token=1 才清掉。"""
+    cfg = alert_config()
+    if data.get("kind"):
+        cfg["kind"] = str(data["kind"]).strip().lower()
+        if cfg["kind"] not in ALERT_KINDS:
+            cfg["kind"] = "off"
+    for k in ("webhook", "base", "target", "type"):
+        if k in data:
+            cfg[k] = str(data.get(k) or "").strip()
+    if data.get("token"):
+        cfg["token"] = str(data["token"]).strip()
+    if data.get("clear_token"):
+        cfg["token"] = ""
+    cfg["type"] = (cfg.get("type") or "private").lower()
+    ALERT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    ALERT_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=1))
+    os.chmod(ALERT_FILE, 0o600)
+    _alert_apply(cfg)
+    log("告警推送配置已保存：%s%s" % (KIND_LABEL.get(cfg["kind"], cfg["kind"]),
+                                "（还没配全，不会推送）"
+                                if cfg["kind"] != "off" and not alert_ready(cfg) else ""))
+    return cfg
+
+
 def _alert_payload(text):
     """按 ALERT_KIND 组装 webhook 体，覆盖企业微信/飞书/Server酱/Bark/ntfy/通用 JSON。"""
     if ALERT_KIND == "wecom":
@@ -149,8 +229,26 @@ def _alert_payload(text):
                       ensure_ascii=False), "application/json"
 
 
+def alert_push(text):
+    """真正推一条（不写 alerts.jsonl）—— notify() 和「测试推送」共用。"""
+    if ALERT_KIND == "onebot":
+        return onebot_send(text)
+    if ALERT_KIND == "off" or not ALERT_WEBHOOK:
+        return False
+    body, ctype = _alert_payload(text)
+    try:
+        req = urllib.request.Request(ALERT_WEBHOOK, data=body.encode(),
+                                     headers={"Content-Type": ctype})
+        urllib.request.urlopen(req, timeout=10).read()
+        log("告警已推送（%s）" % KIND_LABEL.get(ALERT_KIND, ALERT_KIND))
+        return True
+    except Exception as e:
+        log("告警推送失败：%s" % str(e)[:90])
+        return False
+
+
 def notify(kind, text, once_key=None):
-    """告警：写 alerts.jsonl + 推到 ALERT_WEBHOOK（没配就只留在面板上）。
+    """告警：写 alerts.jsonl + 推到当前配置的渠道（没配就只留在面板上）。
 
     once_key 给了就「同一天同一类只推一次」，避免保活每 5 分钟刷屏。
     """
@@ -168,20 +266,7 @@ def notify(kind, text, once_key=None):
         if STATE["alerted"].get(k):
             return False
         STATE["alerted"][k] = 1
-    if ALERT_KIND == "onebot":
-        return onebot_send(text)
-    if not ALERT_WEBHOOK:
-        return False
-    body, ctype = _alert_payload(text)
-    try:
-        req = urllib.request.Request(ALERT_WEBHOOK, data=body.encode(),
-                                     headers={"Content-Type": ctype})
-        urllib.request.urlopen(req, timeout=10).read()
-        log("告警已推送")
-        return True
-    except Exception as e:
-        log("告警推送失败：%s" % str(e)[:90])
-        return False
+    return alert_push(text)
 
 
 def onebot_send(text):
@@ -214,6 +299,9 @@ def load_alerts():
         STATE["alerts"] = [json.loads(x) for x in reversed(lines) if x.strip()]
     except Exception:
         STATE["alerts"] = []
+
+
+_alert_apply(alert_config())   # 启动时用「env + data/alert_config.json」定下当前渠道
 
 
 def submit_eval(target, js, timeout=40):
@@ -423,6 +511,32 @@ def pump_jobs():
                 out = {"ok": False, "error": str(e)[:200]}
             finally:
                 BUSY = False
+            with JOB_CV:
+                job["result"] = out
+                job["done"] = True
+                JOB_CV.notify_all()
+            continue
+        if job.get("kind") == "task":
+            BUSY = True
+            try:
+                ok = run_one_task(job.get("tag") or "")
+                out = {"ok": bool(ok), "tag": job.get("tag"), "points": STATE.get("points")}
+            except AuthExpired:
+                out = {"ok": False, "error": "登录态失效，先重新登录"}
+            except Exception as e:
+                out = {"ok": False, "error": str(e)[:200]}
+            finally:
+                BUSY = False
+            with JOB_CV:
+                job["result"] = out
+                job["done"] = True
+                JOB_CV.notify_all()
+            continue
+        if job.get("kind") == "open":
+            try:
+                out = {"ok": True, "url": open_task_page(job.get("tag") or "")}
+            except Exception as e:
+                out = {"ok": False, "error": str(e)[:200]}
             with JOB_CV:
                 job["result"] = out
                 job["done"] = True
@@ -2954,139 +3068,135 @@ def keepalive():
     return changed
 
 
-PAGE_HTML = """<!doctype html><html lang=zh><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1">
-<title>华为云成长中心 · 控制台</title>
-<style>
-:root{--bg:#f6efdd;--card:#fffaf0;--line:#e6d9bd;--fg:#463a29;--dim:#8d7c62;--ok:#2f8f4e;--warn:#b07d12;--bad:#c0392b}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
-.wrap{max-width:1080px;margin:0 auto;padding:24px 18px 60px}
-header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px}
-h1{font-size:18px;margin:0;font-weight:600}
-#st{font-size:13px;color:var(--dim)}
-.dot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:6px;background:var(--dim);vertical-align:middle}
-#st.live .dot{background:var(--ok);box-shadow:0 0 6px rgba(47,143,78,.55)}
-#st.need .dot{background:var(--bad);box-shadow:0 0 6px rgba(192,57,43,.5)}
-.spacer{flex:1}
-button,.btn{background:#8c6239;color:#fff;border:0;border-radius:6px;padding:7px 13px;font-size:13px;cursor:pointer;text-decoration:none;display:inline-block;font-family:inherit}
-button.ghost{background:#fbf4e4;border:1px solid var(--line);color:var(--fg)}button.ghost:hover{background:#f3e8cd}button:hover,.btn:hover{filter:brightness(.94)}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px}
-.kpi{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;box-shadow:0 1px 2px rgba(122,101,66,.06)}
-.kpi b{display:block;font-size:22px;margin-top:2px;font-weight:600}
-.kpi span{color:var(--dim);font-size:12px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:16px;box-shadow:0 1px 3px rgba(122,101,66,.07)}
-.card h2{font-size:12px;margin:0 0 10px;color:var(--dim);font-weight:600;letter-spacing:.06em}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line)}
-th{color:var(--dim);font-weight:500;font-size:12px}
-tr:last-child td{border-bottom:0}
-th{background:#fbf4e4}tbody tr:hover td{background:#fdf8ec}.yes{color:var(--ok)}.no{color:var(--warn)}.wait{color:var(--dim)}
-pre{background:#f3e8cd;border:1px solid var(--line);border-radius:8px;padding:10px;max-height:300px;overflow:auto;font-size:12px;color:#5b4a33;font-family:ui-monospace,Menlo,Consolas,monospace;margin:0;white-space:pre-wrap}
-.alert{background:#fbeedd;border:1px solid #e6cfa9;color:#8a5a1d;border-radius:8px;padding:9px 12px;margin-bottom:8px;font-size:13px}
-.alert b{color:#a8601a}
-.muted{color:var(--dim);font-size:12px}
-.inp{background:#fffdf7;border:1px solid var(--line);border-radius:6px;padding:7px 9px;font:inherit;color:inherit;flex:1;min-width:200px}
-.airow{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:9px}
-.airow>label{color:var(--dim);font-size:12px;min-width:64px}
-label.chk{display:flex;align-items:center;gap:6px;color:var(--fg);font-size:13px;min-width:auto}
-</style>
-<div class=wrap>
-<header>
-  <h1>华为云成长中心 · 控制台</h1>
-  <span id=st><span class=dot></span><span id=stx>读取中…</span></span>
-  <span class=spacer></span>
-  <a class=btn id=vnc target=_blank>打开远程桌面</a>
-  <button class=ghost id=relogin>重新登录</button>
-  <button class=ghost id=star>补 Star 任务</button>
-  <button class=ghost id=aidev>补 AI 云原生</button>
-  <button id=run>立即跑一次</button>
-</header>
-<div class=grid id=kpi></div>
-<div id=alerts></div>
-<div class=card><h2>任务状态</h2>
-  <table id=tasks><thead><tr><th>来源</th><th>任务</th><th>分值</th><th>周期</th><th>状态</th></tr></thead><tbody></tbody></table>
-  <div class=muted id=tmeta style="margin-top:8px"></div>
-</div>
-<div class=card><h2>AI 接入（可选 · 只用于生成 Issue 文案）</h2>
-  <div class=airow><label>接口地址</label><input class=inp id=ai_base placeholder="https://api.openai.com/v1（任何 OpenAI 兼容端点）"></div>
-  <div class=airow><label>模型</label><input class=inp id=ai_model placeholder="gpt-4o-mini / deepseek-v4.1-flash …"></div>
-  <div class=airow><label>API Key</label><input class=inp id=ai_key type=password placeholder="留空表示不修改已保存的 Key"></div>
-  <div class=airow>
-    <label class=chk><input type=checkbox id=ai_on> 启用 AI 生成</label>
-    <button id=ai_save>保存配置</button>
-    <button class=ghost id=ai_test>测试连接</button>
-    <span class=muted id=ai_state>读取中…</span>
-  </div>
-  <div class=muted>不启用也能正常跑，Issue 内容用内置模板。启用后会把「关联案例的标题与简介」发给所配置的模型，生成一条更具体的建议。</div>
-</div>
-<div class=card><h2>运行日志</h2><pre id=log></pre></div>
-<div class=muted id=foot></div>
-</div>
-<script>
-var $=function(s){return document.querySelector(s)};
-function esc(s){return (s==null?'':String(s)).replace(/[&<>]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;'}[c]})}
-function load(){
-  fetch('/api/summary',{cache:'no-store'}).then(function(r){return r.json()}).then(function(d){
-    var st=$('#st');
-    st.className = d.state==='live' ? 'live' : (d.state==='need_login' ? 'need' : '');
-    $('#stx').textContent = d.state==='live' ? ('在线 · '+(d.user||'')) :
-        (d.state==='need_login' ? '需要人工登录' : ('运行中（'+d.state+'）'));
-    var s=d.summary||{};
-    var cells=[['当前积分', d.points==null?'—':d.points],
-               ['今日完成', s.total?((s.done||0)+' / '+s.total):'—'],
-               ['最后保活', (d.last||'—').slice(11)],
-               ['数据时间', (s.at||'—').slice(11)]];
-    $('#kpi').innerHTML=cells.map(function(x){
-      return '<div class=kpi><span>'+x[0]+'</span><b>'+esc(x[1])+'</b></div>'}).join('');
-    $('#alerts').innerHTML=(d.alerts||[]).slice(0,3).map(function(a){
-      return '<div class=alert><b>'+esc(a.kind)+'</b> '+esc(a.text)+' <span class=muted>'+esc(a.at)+'</span></div>'}).join('');
-    var rows=(d.tasks||[]).map(function(t){
-      var pend=(d.pending||[]).indexOf(t.tag)>=0;
-      return '<tr><td class=wait>'+esc(t.src)+'</td><td>'+esc(t.title)+'</td><td>'+esc(t.points)+
-             '</td><td class=wait>'+esc(t.cycle)+'</td><td class="'+(t.done?'yes':(pend?'':'no'))+'">'+
-             (t.done?'已完成':(pend?'待记账（动作已完成，等平台核对）':'未完成'))+'</td></tr>'}).join('');
-    $('#tasks tbody').innerHTML = rows || '<tr><td colspan=5 class=wait>还没拿到任务数据</td></tr>';
-    $('#tmeta').textContent = s.error ? ('汇总失败：'+s.error) : (s.at ? ('数据时间 '+s.at) : '');
-    $('#log').textContent=(d.log||[]).join('\\n');
-    $('#foot').textContent='每 15 秒自动刷新 · JSON: /status · /api/summary';
-    $('#vnc').href=location.origin+'/vnc.html?autoconnect=1&resize=scale';
-  }).catch(function(e){ $('#stx').textContent='面板连不上容器'; });
+# ---------------- 故障切换：14 项任务的单点重试 / 打开页面 ----------------
+# (标题, 模式, 说明, 分值, 周期)；mode=auto 有自动路径，manual 只能开页面手点。
+# 平台新增任务时在这里补一行，控制台「故障切换」会自动多一条（前端不写死清单）。
+TASK_META = {
+    "daily_login": ("每日签到", "auto", "直接调签到接口，秒级完成", 10, "DAILY"),
+    "ai_devspace_try": ("体验 AI DevSpace", "auto",
+                        "打开实践中心点【前往AI DevSpace实践】，记账靠页面按钮自己上报", 30, "DAILY"),
+    "hm_daily_case_view": ("每日浏览一个鸿蒙案例", "auto",
+                           "容器里打开案例页停留，页面自己发心跳", 10, "DAILY"),
+    "hm_star_case_repo": ("Star 一个鸿蒙案例代码仓", "auto",
+                          "用 GitCode 令牌 Star 未 Star 过的案例仓（与鸿蒙站 Star 是同一次动作）", 30, "DAILY"),
+    "ai_native_daily_case": ("体验AI云原生实践案例", "auto",
+                             "按技术选型挑案例 → 进环境 → 停留 40 秒 → 等 practice-starts 上报（最长 3 分钟）", 30, "DAILY"),
+    "ai_native_weekly_issue": ("给AI云原生开发实践中心提 Issue", "auto",
+                               "挑未提过 Issue 的案例仓提一条真实建议（1 小时内不重复）", 60, "WEEKLY"),
+    "star_practice_repo": ("每周 Star 一个 Agent 开发实践中心代码仓", "auto",
+                           "GitCode agent-best-practices 挑未 Star 的仓真 Star，再查任务状态", 50, "WEEKLY"),
+    "issue_feedback_practice_repo": ("每周给 Agent 开发实践中心代码仓提 Issue", "auto",
+                                     "同组织挑仓提一条真实 Issue，平台约 20 分钟异步核对", 60, "WEEKLY"),
+    "hm_weekly_case_experience": ("每周实践一次鸿蒙案例", "auto",
+                                  "鸿蒙云端实践：体验版容器 → WebUI 建项目（3~25 分钟）", 100, "WEEKLY"),
+    "grape_open_source": ("Star 开源项目 Grape 代码仓", "manual",
+                          "没有接口路径：打开成长中心任务页，自己点【去完成】", 50, "LIMIT"),
+    "publish_work_gallery": ("在开发者作品展览馆中发布作品", "manual",
+                             "没有接口路径：打开成长中心任务页，自己点【去完成】", 200, "MONTHLY"),
+    "case-view-daily": ("每日浏览一个鸿蒙案例（鸿蒙站）", "auto",
+                        "与成长中心那条同一个动作，跑一次两边都记账", 10, "DAILY"),
+    "gitcode-star": ("Star 鸿蒙开发实践中心案例仓（鸿蒙站）", "auto",
+                     "Star 一个案例仓并查记账", 30, "DAILY"),
+    "cloud-practice": ("云端实践（鸿蒙站）", "auto",
+                       "体验版容器建项目，3~25 分钟，会占核时", 100, "WEEKLY"),
 }
-function post(p){
-  fetch(p,{method:'POST'}).then(function(r){return r.json()}).then(function(j){
-    if(j && j.queued===false){ alert(j.reason||'已被拒绝') } else { load() }
-  }).catch(function(){ load() });
+
+# 「打开页面」落到哪。都是固定站点，前端只传 tag，不接受任意 URL。
+TASK_OPEN = {
+    "daily_login": GROW,
+    "ai_devspace_try": HANDS_ON,
+    "hm_daily_case_view": HARM + "/cases",
+    "case-view-daily": HARM + "/cases",
+    "hm_star_case_repo": "https://gitcode.com/agent-best-practices",
+    "gitcode-star": "https://gitcode.com/agent-best-practices",
+    "star_practice_repo": "https://gitcode.com/agent-best-practices",
+    "issue_feedback_practice_repo": "https://gitcode.com/agent-best-practices",
+    "ai_native_daily_case": AIDEV,
+    "ai_native_weekly_issue": AIDEV,
+    "hm_weekly_case_experience": HARMONY,
+    "cloud-practice": HARMONY,
+    "grape_open_source": GROW,
+    "publish_work_gallery": GROW,
 }
-$('#run').onclick=function(){post('/run')};
-$('#relogin').onclick=function(){post('/relogin')};
-$('#star').onclick=function(){post('/star')};
-$('#aidev').onclick=function(){post('/aidev')};
-function loadAI(){
-  fetch('/api/ai',{cache:'no-store'}).then(function(r){return r.json()}).then(function(d){
-    $('#ai_base').value=d.base||''; $('#ai_model').value=d.model||''; $('#ai_on').checked=!!d.enabled;
-    var s=d.enabled?(d.has_key?'已启用':'已启用，但缺 API Key'):'未启用';
-    if(d.last&&d.last.at){s+=' · 最近测试 '+String(d.last.at).slice(11)+' '+(d.last.ok?'成功':'失败')}
-    $('#ai_state').textContent=s;
-  }).catch(function(){ $('#ai_state').textContent='读取失败' });
-}
-$('#ai_save').onclick=function(){
-  fetch('/api/ai',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({enabled:$('#ai_on').checked,base:$('#ai_base').value,
-                         model:$('#ai_model').value,key:$('#ai_key').value})})
-  .then(function(r){return r.json()}).then(function(){ $('#ai_key').value=''; loadAI() })
-  .catch(function(){ $('#ai_state').textContent='保存失败' });
-};
-$('#ai_test').onclick=function(){
-  $('#ai_state').textContent='测试中…';
-  fetch('/api/ai/test',{method:'POST'}).then(function(r){return r.json()}).then(function(d){
-    if(d.ok){ $('#ai_state').textContent='连接正常：'+d.reply; loadAI() }
-    else { $('#ai_state').textContent='失败：'+(d.error||'未知错误') }
-  }).catch(function(){ $('#ai_state').textContent='测试请求失败' });
-};
-loadAI();
-load();setInterval(load,15000);
-</script>"""
+
+
+def open_task_page(tag):
+    """把这个任务的页面开到容器浏览器里（走 VNC 手动点），页面自己会上报。"""
+    url = TASK_OPEN.get(tag) or GROW
+    page = PAGES.get("show")
+    if page is None:
+        raise RuntimeError("浏览器还没起来")
+    page.bring_to_front()
+    page.goto(url, wait_until="commit", timeout=45000)
+    log("已在容器浏览器打开「%s」→ %s（用远程桌面手动操作，页面自己会上报）"
+        % ((TASK_META.get(tag) or ("未知任务",))[0], url))
+    return url
+
+
+def run_one_task(tag):
+    """故障切换：只跑一项。真操作，不补假数据。"""
+    meta = TASK_META.get(tag)
+    if not meta:
+        log("未知任务：%s" % tag)
+        return False
+    if meta[1] != "auto":
+        log("任务「%s」没有自动路径，已跳过（请用「打开页面」手动点）" % meta[0])
+        return False
+    log("—— 单项重试：%s ——" % meta[0])
+    ok = False
+    try:
+        if tag == "daily_login":
+            r = api(PAGES["grow"], BASE + "/user/sign-in", "POST", {}).get("data") or {}
+            log("签到返回：%s" % json.dumps(r, ensure_ascii=False)[:160])
+            ok = True
+        elif tag == "ai_devspace_try":
+            ok = bool(enter_devspace_daily())
+        elif tag in ("hm_daily_case_view", "case-view-daily"):
+            ok = bool(view_case_daily())
+        elif tag in ("hm_star_case_repo", "gitcode-star"):
+            ok = bool(star_case_daily())
+        elif tag == "ai_native_daily_case":
+            ok = bool(ai_native_case_daily(force=True))
+        elif tag == "ai_native_weekly_issue":
+            ok = bool(ai_native_issue_weekly())
+        elif tag == "star_practice_repo":
+            ok = bool(agent_star_weekly())
+        elif tag == "issue_feedback_practice_repo":
+            ok = bool(agent_issue_weekly())
+        elif tag in ("hm_weekly_case_experience", "cloud-practice"):
+            ok = bool(run_practice())
+    except AuthExpired:
+        STATE["state"] = "need_login"
+        raise
+    log("%s 单项重试%s：%s" % ("✅" if ok else "⚠️", meta[0], "完成" if ok else "没成，看上面日志"))
+    try:
+        refresh_summary()
+    except Exception as e:
+        log("重试后刷新汇总失败：%s" % str(e)[:90])
+    return ok
+
+
+def task_actions():
+    """给控制台「故障切换」用：14 项的标题/说明/当前完成状态。"""
+    rows = STATE.get("tasks") or []
+    done = {r.get("tag"): bool(r.get("done")) for r in rows}
+    pts = {r.get("tag"): r for r in rows}
+    harm = {"case-view-daily", "gitcode-star", "cloud-practice"}
+    items = []
+    for tag, meta in TASK_META.items():
+        hit = pts.get(tag) or {}
+        items.append({"tag": tag, "title": hit.get("title") or meta[0], "mode": meta[1],
+                      "hint": meta[2], "points": hit.get("points") or meta[3],
+                      "cycle": hit.get("cycle") or meta[4], "done": bool(done.get(tag)),
+                      "src": "鸿蒙实践" if tag in harm else "成长中心"})
+    return items
+
+
+try:
+    PAGE_HTML = (Path(__file__).with_name("console.html")).read_text(encoding="utf-8")
+except OSError as _e:  # 镜像里漏拷 console.html 时别让整个进程起不来
+    PAGE_HTML = ("<!doctype html><meta charset=utf-8><title>Growhelper</title>"
+                 "<h1>Growhelper</h1><p>控制台页面文件 console.html 缺失：%s</p>" % _e)
 
 
 
@@ -3187,6 +3297,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps(self._eval(q.get("t", ["harm"])[0], q.get("js", [""])[0]),
                                   ensure_ascii=False, default=str))
             return
+        if self.path.startswith("/api/actions"):
+            self._send(json.dumps({"items": task_actions()}, ensure_ascii=False))
+            return
         if self.path.startswith("/api/aidev"):
             try:
                 st = json.loads(AIDEV_STATE.read_text())
@@ -3203,6 +3316,9 @@ class Handler(BaseHTTPRequestHandler):
                 "cases": st.get("rows") or [], "scanned_at": st.get("scanned_at"),
                 "cache_size": len(_aidev_deep_cache()),
             }, ensure_ascii=False))
+            return
+        if self.path.startswith("/api/alert"):
+            self._send(json.dumps(alert_view(), ensure_ascii=False))
             return
         if self.path.startswith("/api/ai"):
             cfg = ai_config()
@@ -3254,7 +3370,7 @@ class Handler(BaseHTTPRequestHandler):
                 "summary": STATE.get("summary") or {}, "tasks": STATE.get("tasks") or [],
                 "pending": list(PENDING.keys()),
                 "alerts": STATE.get("alerts") or [], "log": STATE.get("log") or [],
-                "vnc_port": VNC_PORT,
+                "vnc_port": VNC_PORT, "busy": bool(BUSY), "version": VERSION,
             }, ensure_ascii=False))
             return
         if self.path.startswith("/status"):
@@ -3289,6 +3405,33 @@ class Handler(BaseHTTPRequestHandler):
             conf = _aidev_conf_save(data)
             self._send(json.dumps({"ok": True, "tech": conf["tech"], "mode": conf["mode"],
                                    "wait_min": conf["wait_min"]}, ensure_ascii=False))
+            return
+        if self.path.startswith("/api/alert"):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b"{}"
+            try:
+                data = json.loads(raw or b"{}")
+                if not isinstance(data, dict):
+                    data = {}
+            except Exception:
+                data = {}
+            if self.path.startswith("/api/alert/test"):
+                cfg = alert_config()
+                if not alert_ready(cfg):
+                    self._send(json.dumps({"ok": False, "kind": cfg["kind"],
+                                           "error": "还没配全（%s）" % KIND_LABEL.get(cfg["kind"], cfg["kind"])},
+                                          ensure_ascii=False))
+                    return
+                ok = alert_push("【Growhelper】测试消息 %s：推送链路正常"
+                                % time.strftime("%m-%d %H:%M:%S"))
+                self._send(json.dumps({"ok": bool(ok), "kind": cfg["kind"],
+                                       "label": KIND_LABEL.get(cfg["kind"], cfg["kind"])},
+                                      ensure_ascii=False))
+                return
+            cfg = alert_save(data)
+            self._send(json.dumps({"ok": True, "kind": cfg["kind"],
+                                   "configured": alert_ready(cfg),
+                                   "has_token": bool(cfg["token"])}, ensure_ascii=False))
             return
         if self.path.startswith("/api/ai"):
             n = int(self.headers.get("Content-Length") or 0)
@@ -3351,6 +3494,37 @@ class Handler(BaseHTTPRequestHandler):
                 while not job["done"] and time.time() < end:
                     JOB_CV.wait(0.5)
             self._send(json.dumps(job["result"] or {"ok": False, "error": "主循环没接任务"}, ensure_ascii=False))
+            return
+        if self.path.startswith("/task"):
+            q = parse_qs(urlparse(self.path).query)
+            tag = q.get("tag", [""])[0]
+            if tag not in TASK_META:
+                self._send(json.dumps({"queued": False, "reason": "未知任务：%s" % tag},
+                                      ensure_ascii=False))
+                return
+            if BUSY or any(j.get("kind") in ("run", "task") for j in JOBS):
+                self._send(json.dumps({"queued": False, "reason": "已有长流程在跑，等它结束再点"},
+                                      ensure_ascii=False))
+                return
+            with JOB_CV:
+                JOBS.append({"kind": "task", "tag": tag, "result": None, "done": False})
+                JOB_CV.notify_all()
+            self._send(json.dumps({"queued": True, "tag": tag,
+                                   "note": "只跑这一项，真操作"}, ensure_ascii=False))
+            return
+        if self.path.startswith("/open"):
+            q = parse_qs(urlparse(self.path).query)
+            tag = q.get("tag", [""])[0]
+            if tag not in TASK_META:
+                self._send(json.dumps({"queued": False, "reason": "未知任务：%s" % tag},
+                                      ensure_ascii=False))
+                return
+            with JOB_CV:
+                JOBS.append({"kind": "open", "tag": tag, "result": None, "done": False})
+                JOB_CV.notify_all()
+            self._send(json.dumps({"queued": True, "url": TASK_OPEN.get(tag) or GROW,
+                                   "note": "已在容器浏览器打开，用远程桌面手动点"},
+                                  ensure_ascii=False))
             return
         if self.path.startswith("/practice"):
             with JOB_CV:

@@ -74,28 +74,39 @@ VNC 用的 websockify 只在容器内 `127.0.0.1:8898` 监听，外部一律经 
 
 ## 控制台
 
-路径 `/console`，米黄色静态页，每 15 秒自动刷新，无前端依赖。
+路径 `/console`，米黄色单页，每 15 秒自动刷新，无前端依赖。顶栏固定：左侧 `Growhelper` + 版本号，右侧依次 **概览 / 故障切换 / 日志 / 系统管理**，最右是状态灯与账号（用 `#概览` 这类 hash 可直接进某一页）。
 
-- 顶部：状态灯与账号 + 五个按钮（打开远程桌面 / 重新登录 / 补 Star 任务 / 补 AI 云原生 / 立即跑一次）
-- KPI：当前积分、今日完成 N/N、最后保活时间、数据时间
-- 12 行任务表（来源 / 任务 / 分值 / 周期 / 状态）+ 告警区 + 运行日志
+| 页 | 内容 |
+| --- | --- |
+| 概览 | 4 张 KPI（当前积分 / 任务完成 N/N / 最后保活 / 数据时间）+ 任务表（任务 / 分值 / 周期 / 状态） |
+| 故障切换 | 14 项任务逐条列出，「重试」= 只跑这一项（已完成显示为「重跑」，重复跑不重复加分）；「打开页面」= 把该任务页开到容器浏览器里，用远程桌面手动点，页面自己上报 |
+| 日志 | 告警 / 报障 + 运行日志，两块各自滚动同屏可见 |
+| 系统管理 | 远程桌面、重新登录、立即跑一次；**告警 / 通知推送**配置；模型接入配置 |
+
+`故障切换` 的清单由 `TASK_META` 一张表驱动，平台新增任务只需补一行；`打开页面` 只接受白名单里的 14 个 tag，不接受任意 URL。
 
 HTTP 接口：
 
 ```bash
-GET  /api/summary      # 状态、积分、任务明细
+GET  /api/summary      # 状态、积分、任务明细、busy、version
 GET  /status           # 精简状态
+GET  /api/actions      # 故障切换清单（tag / 标题 / auto|manual / 说明 / 分值 / 周期 / done / src）
+POST /task?tag=        # 只跑这一项任务（tag 必须在清单里；长流程在跑时拒绝排队）
+POST /open?tag=        # 在容器浏览器里打开该任务的页面，供手动操作
 POST /run              # 立即跑一次日任务
 POST /aidev            # 只跑 AI 云原生两项（`?force=1` 不校验到账；`?case=p_xxx` 指定案例）
-GET  /api/aidev        # 技术选型筛选预览：配置、命中列表、上次选中（控制台不再展示这块面板，用 API 或 .env 配）
+GET  /api/aidev        # 技术选型筛选预览：配置、命中列表、上次选中（控制台不展示这块面板，用 API 或 .env 配）
 POST /api/aidev        # 保存筛选（{"tech":["devspace","codearts"],"mode":"all","wait_min":20}）
-GET  /probe?url=       # 调试：新开一个标签页并 dump iframe（需 BOX_DEBUG=1）
-GET  /click?t=&sel=    # 调试：在指定标签页按选择器点一下（需 BOX_DEBUG=1）
+GET  /api/alert        # 当前告警渠道（Token 只返回 has_token，不回显）
+POST /api/alert        # 保存告警配置（{"kind":"onebot","base":…,"target":…,"type":"group","token":…}）
+POST /api/alert/test   # 按当前配置真发一条测试消息
+POST /relogin          # 重新登录
 POST /weekly           # 只跑两项每周任务（Agent 实践中心 Star + Issue）
 POST /practice         # 只跑云端实践（体验版建项目，约 3–25 分钟）
-POST /relogin          # 重新登录
 POST /star             # 补一次鸿蒙案例 Star 任务
-POST /alert-test       # 发一条测试告警
+GET  /probe?url=       # 调试：新开一个标签页并 dump iframe（需 BOX_DEBUG=1）
+GET  /click?t=&sel=    # 调试：在指定标签页按选择器点一下（需 BOX_DEBUG=1）
+POST /alert-test       # 旧版测试告警端点（等同 /api/alert/test，会写一条告警记录）
 ```
 
 ## 覆盖任务
@@ -158,11 +169,13 @@ POST /alert-test       # 发一条测试告警
 | `AIDEV_WAIT_MIN` | `20` | 等体验版空间码道 WebUI 的上限（分钟） |
 | `AIDEV_FLUSH_SEC` | `180` | 点【开始实践】后原地等 `practice-starts` 上报的最长秒数（页面是延迟上报，提前换页会丢） |
 | `AIDEV_SPACE` | `devstation…/aidevspace?utm_source=aidevbp` | 弹窗被拦时兜底打开的 AI 开发者空间地址 |
-| `ALERT_KIND` | `json` | `onebot` / `wecom` / `feishu` / `serverchan` / `bark` / `ntfy` / `json` |
+| `ALERT_KIND` | `json` | `onebot` / `wecom` / `feishu` / `serverchan` / `bark` / `ntfy` / `json` / `off`（也可在控制台「系统管理」里配） |
 | `ALERT_WEBHOOK` | 空 | webhook 地址（除 OneBot 外都走它） |
-| `ONEBOT_BASE` / `ONEBOT_TOKEN` / `ONEBOT_TARGET` / `ONEBOT_TYPE` | 空 | OneBot v11 HTTP 推送 |
+| `ONEBOT_BASE` / `ONEBOT_TOKEN` / `ONEBOT_TARGET` / `ONEBOT_TYPE` | 空 | OneBot v11 HTTP 推送（也可在控制台「系统管理」里配） |
 | `GITCODE_TOKEN` | 空 | GitCode 个人访问令牌（Star / Issue 任务需要） |
 | `AI_ENABLED` / `AI_BASE` / `AI_MODEL` / `AI_KEY` | 空 | 可选 LLM 接入（OpenAI 兼容），一般直接在控制台配 |
+
+上面 `ALERT_*` / `ONEBOT_*` / `AI_*` 只是**初始默认值**：在控制台保存过之后，以 `data/alert_config.json`（权限 600）和 `data/ai_config.json`（权限 600）为准，改完立刻生效、不用重启容器。
 | `SCREEN` / `TZ` | `:99` / `Asia/Shanghai` | 虚拟显示器号 / 时区 |
 
 `GITCODE_TOKEN` 不建议写进 compose，落文件更安全：
@@ -174,6 +187,8 @@ echo -n '<token>' > data/gitcode_token && chmod 600 data/gitcode_token
 程序优先读环境变量，其次读这个文件。建议把 GitCode 与 GitHub 账号都绑定到成长中心，Star 与 Issue 类任务才走得顺。
 
 ## 告警
+
+**在控制台「系统管理 → 告警 / 通知推送」里配**：选渠道（OneBot / 企业微信 / 飞书 / Server酱 / Bark / ntfy / 通用 Webhook / 不推送），填地址与目标，点「发送测试消息」确认到手机，再点「保存配置」。保存写 `data/alert_config.json`（权限 600），**立刻生效、不用重启**，且优先于环境变量；不配也不影响跑任务，告警只留在「日志」页。
 
 `notify(kind, text, once_key)`，同类告警**每天只推一次**，不会因为每 5 分钟一次保活而刷屏。
 
@@ -202,7 +217,7 @@ Authorization: Bearer <token>
 
 ## AI 接入（可选）
 
-控制台第三张卡片是「AI 接入」，四个字段：接口地址、模型、API Key、是否启用。
+「系统管理」页里有「模型接入」卡片，四个字段：接口地址、模型、API Key、是否启用。
 
 - 只接受 **OpenAI 兼容**的 `/chat/completions`（官方、各类中转、本地 vLLM / Ollama 网关都行）；地址填到 `/v1` 即可，程序自己补 `/chat/completions`。
 - 保存后写 `data/ai_config.json`（权限 600），**控制台保存的值优先于环境变量**；API Key 留空表示不修改已保存的 Key。

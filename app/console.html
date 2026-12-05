@@ -1,0 +1,373 @@
+<!doctype html><html lang=zh><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>Growhelper</title>
+<style>
+:root{--bg:#f6efdd;--card:#fffaf0;--line:#e6d9bd;--fg:#463a29;--dim:#8d7c62;--ok:#2f8f4e;--warn:#b07d12;--bad:#c0392b;--acc:#8c6239}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+
+/* ---- 顶栏 ---- */
+.top{position:sticky;top:0;z-index:20;background:#f9f3e2;border-bottom:1px solid var(--line);
+  box-shadow:0 1px 4px rgba(122,101,66,.08)}
+.topin{display:flex;align-items:center;gap:18px;flex-wrap:wrap;max-width:1080px;margin:0 auto;padding:11px 24px}
+.brand{display:flex;align-items:center;gap:9px;padding-right:18px;border-right:1px solid #eee0c5}
+.logo{width:28px;height:28px;border-radius:8px;background:linear-gradient(145deg,#a97845,#7a5330);color:#fff8ea;
+  font-weight:700;font-size:14px;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 5px rgba(122,83,48,.28)}
+.brand b{font-size:15px;letter-spacing:.01em;font-weight:600}
+.brand .ver{font-size:10.5px;color:var(--dim);background:#f0e4c9;border:1px solid var(--line);border-radius:99px;padding:0 7px;margin-left:2px}
+nav#nav{display:flex;gap:3px;flex-wrap:wrap}
+nav#nav a{padding:7px 14px;border-radius:8px;color:var(--fg);text-decoration:none;font-size:13px;white-space:nowrap}
+nav#nav a:hover{background:#eee0c2}
+nav#nav a.on{background:var(--acc);color:#fff9ec;box-shadow:0 1px 3px rgba(122,83,48,.25)}
+.spacer{flex:1}
+#st{font-size:12.5px;color:var(--dim);white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:6px;background:var(--dim);vertical-align:middle}
+#st.live .dot{background:var(--ok);box-shadow:0 0 6px rgba(47,143,78,.55)}
+#st.need .dot{background:var(--bad);box-shadow:0 0 6px rgba(192,57,43,.5)}
+
+/* ---- 主体 ---- */
+.main{max-width:1080px;margin:0 auto;padding:22px 24px 60px}
+button,.btn{background:var(--acc);color:#fff;border:0;border-radius:6px;padding:7px 13px;font-size:13px;cursor:pointer;text-decoration:none;display:inline-block;font-family:inherit}
+button.ghost,.btn.ghost{background:#fbf4e4;border:1px solid var(--line);color:var(--fg)}button.ghost:hover{background:#f3e8cd}button:hover,.btn:hover{filter:brightness(.94)}
+button[disabled]{opacity:.5;cursor:not-allowed}
+button.sm{padding:4px 10px;font-size:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;box-shadow:0 1px 2px rgba(122,101,66,.06)}
+.kpi b{display:block;font-size:22px;margin-top:2px;font-weight:600}
+.kpi span{color:var(--dim);font-size:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:16px;box-shadow:0 1px 3px rgba(122,101,66,.07)}
+.card h2{font-size:12px;margin:0 0 10px;color:var(--dim);font-weight:600;letter-spacing:.06em}
+table{width:100%;border-collapse:collapse;font-size:13px;table-layout:fixed}
+#tasks th:nth-child(1),#tasks td:nth-child(1){width:auto}
+#tasks th:nth-child(2),#tasks td:nth-child(2){width:74px;text-align:right}
+#tasks th:nth-child(3),#tasks td:nth-child(3){width:96px}
+#tasks th:nth-child(4),#tasks td:nth-child(4){width:170px}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line)}
+th{color:var(--dim);font-weight:500;font-size:12px;background:#fbf4e4}
+tr:last-child td{border-bottom:0}
+tbody tr:nth-child(even) td{background:#fdf9ef}
+tbody tr:hover td{background:#f7eeda}
+.yes{color:var(--ok)}.no{color:var(--warn)}.wait{color:var(--dim)}
+pre{background:#f3e8cd;border:1px solid var(--line);border-radius:8px;padding:10px;max-height:300px;overflow:auto;font-size:12px;color:#5b4a33;font-family:ui-monospace,Menlo,Consolas,monospace;margin:0;white-space:pre-wrap}
+pre.tall{max-height:520px}
+.alist{max-height:330px;overflow:auto;padding-right:6px}
+.alist::-webkit-scrollbar{width:8px}.alist::-webkit-scrollbar-thumb{background:#ddcaa6;border-radius:4px}
+.alert{background:#fbeedd;border:1px solid #e6cfa9;color:#8a5a1d;border-radius:8px;padding:9px 12px;margin-bottom:8px;font-size:13px}
+.alert b{color:#a8601a}
+.muted{color:var(--dim);font-size:12px}
+.inp{background:#fffdf7;border:1px solid var(--line);border-radius:6px;padding:7px 9px;font:inherit;color:inherit;flex:1;min-width:200px}
+select.inp{flex:0 0 190px;min-width:0}
+.sel2{flex:0 0 96px;min-width:0}
+.airow{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:9px}
+.airow>label{color:var(--dim);font-size:12px;min-width:64px}
+label.chk{display:flex;align-items:center;gap:6px;color:var(--fg);font-size:13px;min-width:auto}
+.fxg{font-size:10.5px;color:#7e6a49;letter-spacing:.1em;font-weight:700;margin:16px 0 4px;padding-top:10px;border-top:1px solid #efe3ca}
+.fxg:first-of-type{margin-top:2px}
+.fx{display:flex;align-items:center;gap:10px;padding:9px 2px;border-bottom:1px solid #f0e6d0}
+.fx:last-child{border-bottom:0}
+.fx:hover{background:#fdf8ec}
+.fx .t{flex:1;min-width:0}
+.fx .t b{font-weight:500;font-size:13px;display:block;line-height:1.45}
+.fx .t span{color:var(--dim);font-size:11.5px;line-height:1.5}
+.fx .sc{flex:0 0 66px;text-align:center}
+.fx .m{display:flex;gap:6px;flex:0 0 150px;justify-content:flex-end}
+.chip{display:inline-block;font-size:11px;padding:1px 8px;border-radius:99px;background:#f3e8cd;color:var(--dim);white-space:nowrap}
+.chip.ok{background:#e3f3e6;color:#2a7a44}.chip.nd{background:#fbeedd;color:#a8601a}
+.chip.na{background:#efe6d2;color:#8d7c62}
+.sysrow{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:4px}
+.sysrow .lbl{color:var(--dim);font-size:12px;flex:0 0 78px}
+.sysrow .val{font-size:13px}
+.toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(12px);background:#4b3d2c;color:#fdf6e7;padding:9px 16px;border-radius:8px;font-size:13px;opacity:0;pointer-events:none;transition:.22s;box-shadow:0 6px 16px rgba(60,45,26,.28);max-width:80vw}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.foot{text-align:center;color:var(--dim);font-size:11.5px;padding:6px 0 0}
+@media (max-width:820px){
+  .topin{padding:9px 12px;gap:10px}.brand{padding-right:10px}
+  nav#nav a{padding:6px 10px;font-size:12.5px}
+  .main{padding:16px 12px 50px}
+}
+</style>
+<header class="top">
+ <div class="topin">
+  <div class="brand">
+    <span class="logo">G</span>
+    <b>Growhelper</b>
+    <span class="ver" id="ver">控制台</span>
+  </div>
+  <nav id="nav">
+    <a href="#overview" data-p="overview">概览</a>
+    <a href="#failover" data-p="failover">故障切换</a>
+    <a href="#logs" data-p="logs">日志</a>
+    <a href="#sys" data-p="sys">系统管理</a>
+  </nav>
+  <span class="spacer"></span>
+  <span id="st"><span class="dot"></span><span id="stx">读取中…</span></span>
+ </div>
+</header>
+
+<main class="main">
+  <section id="p-overview">
+    <div class="grid" id="kpi"></div>
+    <div class="card"><h2>任务状态</h2>
+      <table id="tasks"><thead><tr><th>任务</th><th>分值</th><th>周期</th><th>状态</th></tr></thead><tbody></tbody></table>
+      <div class="muted" id="tmeta" style="margin-top:8px"></div>
+    </div>
+  </section>
+
+  <section id="p-failover" hidden>
+    <div class="card"><h2>故障切换</h2>
+      <div class="muted" style="margin-bottom:6px">自动化没跑成功时在这里重跑单项。点「重试 / 重跑」＝只跑这一项（真操作，不补假数据，重复跑不会重复加分）；还不行就点「打开页面」，在远程桌面里手动点一遍，页面自己会上报。</div>
+      <div id="fxlist"></div>
+      <div class="muted" id="fxnote" style="margin-top:10px"></div>
+    </div>
+  </section>
+
+  <section id="p-logs" hidden>
+    <div class="card"><h2>告警 / 报障</h2><div class="alist" id="alerts"><div class="muted">暂无告警</div></div></div>
+    <div class="card"><h2>运行日志</h2><pre class="tall" id="log"></pre></div>
+  </section>
+
+  <section id="p-sys" hidden>
+    <div class="card"><h2>运行控制</h2>
+      <div class="sysrow">
+        <span class="lbl">远程桌面</span>
+        <a class="btn ghost" id="vnc" target="_blank">打开 noVNC 画面</a>
+        <span class="muted">在容器自带浏览器里手动操作，密码 growhelper</span>
+      </div>
+      <div class="sysrow">
+        <span class="lbl">登录态</span>
+        <button class="ghost" id="relogin">重新登录</button>
+        <span class="muted">先自动试 SSO / 密码库，都失败则把告警推到手机</span>
+      </div>
+      <div class="sysrow">
+        <span class="lbl">全量任务</span>
+        <button id="run">立即跑一次</button>
+        <span class="muted">按顺序跑当天全部任务，长流程期间其它按钮会被禁用</span>
+      </div>
+      <div class="sysrow">
+        <span class="lbl">控制台</span>
+        <span class="val">每 15 秒自动刷新</span>
+      </div>
+    </div>
+
+    <div class="card"><h2>告警 / 通知推送</h2>
+      <div class="airow"><label>渠道</label>
+        <select class="inp" id="al_kind">
+          <option value="onebot">OneBot（QQ）</option>
+          <option value="wecom">企业微信机器人</option>
+          <option value="feishu">飞书机器人</option>
+          <option value="serverchan">Server酱</option>
+          <option value="bark">Bark（iOS）</option>
+          <option value="ntfy">ntfy</option>
+          <option value="json">通用 Webhook</option>
+          <option value="off">不推送（只在日志里留）</option>
+        </select>
+      </div>
+      <div id="al_ob">
+        <div class="airow"><label>接口地址</label><input class="inp" id="al_base" placeholder="http://<OneBot 主机>:3000（OneBot v11 HTTP）"></div>
+        <div class="airow"><label>Access Token</label><input class="inp" id="al_token" type="password" placeholder="留空表示不修改已保存的 Token"></div>
+        <div class="airow"><label>目标</label><input class="inp" id="al_target" placeholder="QQ 号或群号">
+          <select class="inp sel2" id="al_type"><option value="group">群</option><option value="private">私聊</option></select>
+        </div>
+      </div>
+      <div id="al_hook" hidden>
+        <div class="airow"><label>Webhook</label><input class="inp" id="al_webhook" placeholder="https://…（企业微信 / 飞书 / Server酱 / Bark / ntfy 的地址）"></div>
+      </div>
+      <div class="airow">
+        <button id="al_save">保存配置</button>
+        <button class="ghost" id="al_test">发送测试消息</button>
+        <span class="muted" id="al_state">读取中…</span>
+      </div>
+      <div class="muted">不配置也能正常跑，告警只留在「日志」页；配置后「掉登录 / 任务没跑完 / 推送失败」会发到手机。保存立刻生效，不用重启。</div>
+    </div>
+
+    <div class="card"><h2>模型接入（可选 · 只用于生成 Issue 文案）</h2>
+      <div class="airow"><label>接口地址</label><input class="inp" id="ai_base" placeholder="https://api.openai.com/v1（任何 OpenAI 兼容端点）"></div>
+      <div class="airow"><label>模型</label><input class="inp" id="ai_model" placeholder="gpt-4o-mini / deepseek-v4.1-flash …"></div>
+      <div class="airow"><label>API Key</label><input class="inp" id="ai_key" type="password" placeholder="留空表示不修改已保存的 Key"></div>
+      <div class="airow">
+        <label class="chk"><input type="checkbox" id="ai_on"> 启用 AI 生成</label>
+        <button id="ai_save">保存配置</button>
+        <button class="ghost" id="ai_test">测试连接</button>
+        <span class="muted" id="ai_state">读取中…</span>
+      </div>
+      <div class="muted">不启用也能正常跑，Issue 内容用内置模板。启用后会把「关联案例的标题与简介」发给所配置的模型，生成一条更具体的建议。</div>
+    </div>
+  </section>
+  <div class="foot">Growhelper · 数据来自容器内浏览器 · 每 15 秒自动刷新</div>
+</main>
+<div class="toast" id="toast"></div>
+<script>
+var $=function(s){return document.querySelector(s)};
+var ACTIONS=null, LASTLOG="";
+function esc(s){return (s==null?'':String(s)).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+function toast(t){var e=$('#toast');e.textContent=t;e.className='toast show';clearTimeout(e._t);e._t=setTimeout(function(){e.className='toast'},2600)}
+var PAGES=['overview','failover','logs','sys'];
+function page(){var h=(location.hash||'#overview').replace('#','');return PAGES.indexOf(h)>=0?h:'overview'}
+var NAMES={overview:'概览',failover:'故障切换',logs:'日志',sys:'系统管理'};
+function route(){
+  var p=page();
+  PAGES.forEach(function(k){var el=$('#p-'+k);if(el)el.hidden=(k!==p)});
+  document.title='Growhelper · '+NAMES[p];
+  Array.prototype.forEach.call(document.querySelectorAll('#nav a'),function(a){a.className=a.getAttribute('data-p')===p?'on':''});
+  if(p==='failover'&&!ACTIONS){loadActions()}
+  if(p==='logs'){var l=$('#log');l.scrollTop=l.scrollHeight}
+  if(p==='sys'&&!$('#ai_state')._loaded){loadAI();loadAlert()}
+}
+window.addEventListener('hashchange',route);
+
+function renderOverview(d){
+  var s=d.summary||{};
+  var cells=[['当前积分', d.points==null?'—':d.points],
+             ['任务完成', s.total?((s.done||0)+' / '+s.total):'—'],
+             ['最后保活', (d.last||'—').slice(11)],
+             ['数据时间', (s.at||'—').slice(11)]];
+  $('#kpi').innerHTML=cells.map(function(x){return '<div class=kpi><span>'+esc(x[0])+'</span><b>'+esc(x[1])+'</b></div>'}).join('');
+  var pend=d.pending||[];
+  var rows=(d.tasks||[]).map(function(t){
+    var isP=pend.indexOf(t.tag)>=0;
+    var txt=t.done?'已完成':(isP?'待记账（动作已完成，等平台核对）':'未完成');
+    return '<tr><td>'+esc(t.title)+'</td><td>'+esc(t.points)+'</td><td class=wait>'+esc(t.cycle)+
+           '</td><td class="'+(t.done?'yes':(isP?'wait':'no'))+'">'+esc(txt)+'</td></tr>'}).join('');
+  $('#tasks tbody').innerHTML=rows||'<tr><td colspan=4 class=wait>还没拿到任务数据</td></tr>';
+  $('#tmeta').textContent=s.error?('汇总失败：'+s.error):'';
+  $('#ver').textContent=d.version?('v'+d.version):'控制台';
+}
+
+function renderLogs(d){
+  var al=(d.alerts||[]).slice(0,20).map(function(a){
+    return '<div class=alert><b>'+esc(a.kind)+'</b> '+esc(a.text)+' <span class=muted>'+esc(a.at)+'</span></div>'}).join('');
+  $('#alerts').innerHTML=al||'<div class=muted>暂无告警</div>';
+  var lines=(d.log||[]).slice().reverse().join('\n');
+  if(lines!==LASTLOG){LASTLOG=lines;var l=$('#log');l.textContent=lines||'（暂无日志）';l.scrollTop=l.scrollHeight}
+}
+
+function load(){
+  fetch('/api/summary',{cache:'no-store'}).then(function(r){return r.json()}).then(function(d){
+    var st=$('#st');
+    st.className=d.state==='live'?'live':(d.state==='need_login'?'need':'');
+    $('#stx').textContent=d.state==='live'?('在线 · '+(d.user||'')):(d.state==='need_login'?'需要人工登录':('运行中（'+(d.state||'?')+'）'));
+    $('#vnc').href=location.origin+'/vnc.html?autoconnect=1&resize=scale';
+    renderOverview(d);renderLogs(d);
+    var busy=!!d.busy;
+    ['#run','#relogin'].forEach(function(s){$(s).disabled=busy});
+    Array.prototype.forEach.call(document.querySelectorAll('#fxlist button'),function(b){b.disabled=busy});
+    if(ACTIONS){ACTIONS.done=ACTIONS.done||{};
+      (d.tasks||[]).forEach(function(t){if(t.tag)ACTIONS.done[t.tag]=!!t.done});
+      renderActions()}
+  }).catch(function(){ $('#stx').textContent='面板连不上容器' });
+}
+
+function loadActions(){
+  fetch('/api/actions',{cache:'no-store'}).then(function(r){return r.json()}).then(function(d){
+    ACTIONS=d;renderActions();
+  }).catch(function(){ $('#fxnote').textContent='读取任务清单失败' });
+}
+
+function renderActions(){
+  if(!ACTIONS||!ACTIONS.items)return;
+  var dn=ACTIONS.done||{};
+  var groups=[['成长中心',[]],['鸿蒙实践',[]]];
+  ACTIONS.items.forEach(function(it){
+    var g=(it.src==='鸿蒙实践')?groups[1]:groups[0]; g[1].push(it)});
+  var html=groups.map(function(g){
+    if(!g[1].length)return '';
+    var rows=g[1].map(function(it){
+      var done=(it.tag in dn)?dn[it.tag]:!!it.done;
+      var st=done?'<span class="chip ok">已完成</span>':'<span class="chip nd">未完成</span>';
+      var btns=it.mode==='auto'
+        ? '<button class="ghost sm" data-act="retry" data-tag="'+esc(it.tag)+'">'+(done?'重跑':'重试')+'</button>'
+        : '';
+      var lead=it.mode==='auto'?'':'<span class="chip na">手动</span> ';
+      return '<div class=fx><div class=t><b>'+esc(it.title)+'</b>'+
+             '<span>'+lead+esc(it.points)+' 分 · '+esc(it.cycle)+' · '+esc(it.hint)+'</span></div>'+
+             '<div class=sc>'+st+'</div>'+
+             '<div class=m>'+btns+'<button class="ghost sm" data-act="open" data-tag="'+esc(it.tag)+'">打开页面</button></div></div>';
+    }).join('');
+    return '<div class=fxg>'+esc(g[0])+' · '+g[1].length+' 项</div>'+rows;
+  }).join('');
+  $('#fxlist').innerHTML=html;
+  $('#fxnote').textContent='共 '+ACTIONS.items.length+' 项。「重跑」只跑这一项（已完成也能重跑，不会重复加分）；「打开页面」把它开到容器浏览器里，用远程桌面手动点，页面自己会上报。';
+}
+
+document.addEventListener('click',function(e){
+  var b=e.target.closest ? e.target.closest('#fxlist button') : null;
+  if(!b)return;
+  var tag=b.getAttribute('data-tag'), act=b.getAttribute('data-act');
+  if(!tag||!act||b.disabled)return;
+  var url=act==='retry'?('/task?tag='+encodeURIComponent(tag)):('/open?tag='+encodeURIComponent(tag));
+  b.disabled=true;
+  fetch(url,{method:'POST'}).then(function(r){return r.json()}).then(function(j){
+    toast(j.queued===false?(j.reason||'已被拒绝'):(act==='retry'?'已排入队列，正在跑这一项…':'已在容器浏览器打开该页面'));
+    setTimeout(function(){b.disabled=false;load()},1200);
+    if(act==='open'&&j.url)toast('已打开 '+j.url);
+  }).catch(function(){b.disabled=false;toast('请求失败')});
+});
+
+function post(p){fetch(p,{method:'POST'}).then(function(r){return r.json()}).then(function(j){
+  if(j&&j.queued===false){toast(j.reason||'已被拒绝')}else{toast('已排入队列');load()}
+  setTimeout(load,1500)}).catch(function(){load()})}
+$('#run').onclick=function(){post('/run')};
+$('#relogin').onclick=function(){post('/relogin')};
+
+function renderAlert(d){
+  $('#al_kind').value=d.kind||'off';
+  $('#al_base').value=d.base||'';
+  $('#al_target').value=d.target||'';
+  $('#al_type').value=d.type||'group';
+  $('#al_webhook').value=d.webhook||'';
+  var ob=(d.kind==='onebot');
+  $('#al_ob').hidden=!ob;
+  $('#al_hook').hidden=ob||d.kind==='off';
+  var s=d.kind==='off'?'不推送':(d.configured?(d.label+' · 已配置'):(d.label+' · 还没配全，不会推送'));
+  if(ob&&d.has_token)s+=' · Token 已保存';
+  $('#al_state').textContent=s;$('#al_state')._loaded=1;
+}
+function loadAlert(){
+  fetch('/api/alert',{cache:'no-store'}).then(function(r){return r.json()}).then(renderAlert)
+    .catch(function(){ $('#al_state').textContent='读取失败' });
+}
+$('#al_kind').onchange=function(){
+  var k=$('#al_kind').value;
+  $('#al_ob').hidden=(k!=='onebot');
+  $('#al_hook').hidden=(k==='onebot'||k==='off');
+};
+$('#al_save').onclick=function(){
+  fetch('/api/alert',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({kind:$('#al_kind').value,base:$('#al_base').value,webhook:$('#al_webhook').value,
+                         target:$('#al_target').value,type:$('#al_type').value,token:$('#al_token').value})})
+  .then(function(r){return r.json()}).then(function(j){
+    $('#al_token').value='';toast(j.configured?'已保存并生效':'已保存（还没配全）');loadAlert()})
+  .catch(function(){ $('#al_state').textContent='保存失败' });
+};
+$('#al_test').onclick=function(){
+  $('#al_state').textContent='发送中…';
+  fetch('/api/alert/test',{method:'POST'}).then(function(r){return r.json()}).then(function(d){
+    if(d.ok){ $('#al_state').textContent='已发送（'+d.label+'），去手机看一眼';toast('测试消息已发出') }
+    else { $('#al_state').textContent='发送失败：'+(d.error||d.label||'未知错误') }
+  }).catch(function(){ $('#al_state').textContent='测试请求失败' });
+};
+
+function loadAI(){
+  fetch('/api/ai',{cache:'no-store'}).then(function(r){return r.json()}).then(function(d){
+    $('#ai_base').value=d.base||'';$('#ai_model').value=d.model||'';$('#ai_on').checked=!!d.enabled;
+    var s=d.enabled?(d.has_key?'已启用':'已启用，但缺 API Key'):'未启用';
+    if(d.last&&d.last.at){s+=' · 最近测试 '+String(d.last.at).slice(11)+' '+(d.last.ok?'成功':'失败')}
+    $('#ai_state').textContent=s;$('#ai_state')._loaded=1;
+  }).catch(function(){ $('#ai_state').textContent='读取失败' });
+}
+$('#ai_save').onclick=function(){
+  fetch('/api/ai',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({enabled:$('#ai_on').checked,base:$('#ai_base').value,
+                         model:$('#ai_model').value,key:$('#ai_key').value})})
+  .then(function(r){return r.json()}).then(function(){ $('#ai_key').value='';toast('已保存');loadAI() })
+  .catch(function(){ $('#ai_state').textContent='保存失败' });
+};
+$('#ai_test').onclick=function(){
+  $('#ai_state').textContent='测试中…';
+  fetch('/api/ai/test',{method:'POST'}).then(function(r){return r.json()}).then(function(d){
+    if(d.ok){ $('#ai_state').textContent='连接正常：'+d.reply;toast('连接正常');loadAI() }
+    else { $('#ai_state').textContent='失败：'+(d.error||'未知错误') }
+  }).catch(function(){ $('#ai_state').textContent='测试请求失败' });
+};
+route();load();setInterval(load,15000);
+</script>
