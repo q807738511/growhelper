@@ -37,7 +37,7 @@ PRACTICE_PAGE = HARMONY + "cloud/version-select"
 HANDS_ON = "https://hands-on-agent.developer.huaweicloud.com/#tasks"
 BASE = "https://grow-dataset.developer.huaweicloud.com/api/v1/hdgrowservice"
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 PORT = int(os.getenv("BOX_PORT", "8799"))
 VNC_PORT = os.getenv("VNC_PORT", "8898")
 # noVNC/websockify 只在容器内监听（host 网络下绑 127.0.0.1 = 仅本机可达），对外统一走 BOX_PORT
@@ -1949,6 +1949,10 @@ AIDEV_TECH = tuple(x.strip() for x in (os.getenv("AIDEV_TECH", "devspace,codeart
 AIDEV_TECH_MODE = (os.getenv("AIDEV_TECH_MODE", "all") or "all").strip().lower()   # all | any | off
 AIDEV_TECH_DEEP = os.getenv("AIDEV_TECH_DEEP", "1") == "1"
 AIDEV_WAIT_MIN = int(os.getenv("AIDEV_WAIT_MIN", "20") or 20)
+# 案例页「开始实践 / 开发者空间」按钮点的都是 https://devstation.developer.huaweicloud.com/aidevspace
+# （window.open 新标签页）。被弹窗拦截或点了没反应时，用这个地址自己开一页兜底。
+AIDEV_SPACE = os.getenv("AIDEV_SPACE", "https://devstation.developer.huaweicloud.com/aidevspace?utm_source=aidevbp")
+AIDEV_FLUSH_SEC = int(os.getenv("AIDEV_FLUSH_SEC", "180") or 180)
 AIDEV_TECH_RULES = {
     "devspace": (r"AI\s*开发者空间", r"AI\s*DevSpace"),
     "codearts": (r"码道", r"CodeArts"),
@@ -2180,6 +2184,68 @@ def _aidev_pick(items, force_id=""):
     return pick, rows, matched
 
 
+def _ps_arm(page):
+    """在案例页装一个观测钩子，记录页面自己发的 practice-starts 上报。
+
+    0.3.3 才能查到的真相：页面把「上报」交给 de()/me()，dwell 不够 30 秒就排一个
+    setTimeout 延后上报；一旦这页被导航走（组件卸载 Yt() 清理），排队的上报直接丢。
+    所以点击后必须原地等上报真的发出去，不能马上换页。
+    """
+    try:
+        return page.evaluate("""() => {
+          window.__ps = window.__ps || [];
+          if (window.__psHooked) return 'ok';
+          window.__psHooked = 1;
+          const of = window.fetch;
+          window.fetch = function(a, b){
+            const p = of.apply(window, arguments);
+            try{
+              if (String(a).indexOf('/analytics/practice-starts') >= 0){
+                p.then(function(r){ window.__ps.push({s:r.status, b:(b&&b.body)||'', t:Date.now()}); })
+                 .catch(function(){ window.__ps.push({s:-1, b:(b&&b.body)||'', t:Date.now()}); });
+              }
+            }catch(e){}
+            return p;
+          };
+          return 'ok';
+        }""")
+    except Exception as e:
+        log("装记账观测钩子失败：%s" % str(e)[:90])
+        return ""
+
+
+def _ps_read(page):
+    try:
+        rows = page.evaluate("() => window.__ps || []")
+        return rows if isinstance(rows, list) else []
+    except Exception:
+        return []
+
+
+def _ps_wait(page, pid, timeout=None):
+    """等页面把 practice-starts 真的上报出去（延迟上报最长见过约 2 分钟）。"""
+    timeout = timeout or AIDEV_FLUSH_SEC
+    end = time.time() + timeout
+    while time.time() < end:
+        for r in _ps_read(page):
+            body = r.get("b") or ""
+            if pid not in body:
+                continue
+            if r.get("s") != 200:
+                log("记账上报被拒（HTTP %s），案例 %s" % (r.get("s"), pid))
+                return False
+            dwell = ""
+            try:
+                dwell = "%s 秒" % round(json.loads(body).get("dwell_ms", 0) / 1000, 1)
+            except Exception:
+                pass
+            log("✅ 记账已上报：practice-starts %s（停留 %s）" % (pid, dwell or "未解析"))
+            return True
+        idle(4)
+    log("等了 %s 秒没看到 practice-starts 上报（案例 %s）" % (timeout, pid))
+    return False
+
+
 def _case_dwell(page, seconds=32):
     """服务端按前台停留时长记账 —— 页面必须在可见状态真停留，别偷偷切后台。"""
     try:
@@ -2266,7 +2332,19 @@ def _case_devspace(page, pick):
                 dev = p
                 break
     if dev is None:
-        log("进不了 AI 开发者空间（没有新标签页）")
+        # 弹窗被拦 / 点了没反应时自己开一页进空间：记账已经在点击时排上了，
+        # 这里只是把「真的进环境」这一步补齐，不让它拖累任务判定。
+        try:
+            if _CTX is None:
+                raise RuntimeError("浏览器上下文还没就绪")
+            dev = _CTX.new_page()
+            dev.goto(AIDEV_SPACE, wait_until="domcontentloaded", timeout=60000)
+            log("新标签页没开出来，直接打开 AI 开发者空间：%s" % AIDEV_SPACE)
+        except Exception as e:
+            log("直接打开 AI 开发者空间也失败：%s" % str(e)[:90])
+            dev = None
+    if dev is None:
+        log("进不了 AI 开发者空间（没有新标签页，兜底也失败）")
         return False
     PAGES["devspace"] = dev
     try:
@@ -2354,10 +2432,35 @@ def ai_native_case_daily(force=False, case_id=""):
     except Exception as e:
         log("打不开案例详情：%s" % str(e)[:90])
         return False
-    _case_dwell(page, 32)
-    ok = _case_devspace(page, pick) if pick["dev"] else _case_start(page, pick)
-    if not ok:
+    _ps_arm(page)
+    _case_dwell(page, 40)
+    entered = _case_devspace(page, pick) if pick["dev"] else _case_start(page, pick)
+    sent = _ps_wait(page, pick["id"])
+    if not sent:
+        # 兜底：页面偶尔把第一次点击吞掉（骨架屏/弹层），重载再点一次
+        log("第一次点击没上报，重载案例页重试一次")
+        try:
+            page.bring_to_front()
+            page.goto("%s/practices/%s" % (AIDEV, pick["id"]),
+                      wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_selector(".start-button, .devspace-button", timeout=40000, state="visible")
+            _ps_arm(page)
+            _case_dwell(page, 42)
+            if pick["dev"]:
+                _case_devspace(page, pick)
+            else:
+                _case_start(page, pick)
+            sent = _ps_wait(page, pick["id"], 120)
+        except Exception as e:
+            log("重试点击失败：%s" % str(e)[:90])
+    if not sent and not entered:
+        notify("aidev", "AI 云原生案例：点了开始实践但没上报记账（%s），今天这 30 分可能不到账"
+               % pick["id"], once_key="aidev-ps")
         return False
+    if not sent:
+        log("⚠️ 进了环境但没抓到 practice-starts 上报，继续查积分（可能页面用别的方式上报）")
+    if not entered:
+        log("入口没完全就绪（%s），但记账已上报，继续查积分" % ("开发者空间" if pick["dev"] else "开始实践"))
     if force:
         log("强制模式：不校验积分是否到账")
         return True
@@ -2861,27 +2964,6 @@ label.chk{display:flex;align-items:center;gap:6px;color:var(--fg);font-size:13px
   </div>
   <div class=muted>不启用也能正常跑，Issue 内容用内置模板。启用后会把「关联案例的标题与简介」发给所配置的模型，生成一条更具体的建议。</div>
 </div>
-<div class=card><h2>AI 案例技术选型筛选</h2>
-  <div class=airow>
-    <label class=chk><input type=checkbox data-tech=devspace> 华为云 AI 开发者空间（体验版）</label>
-    <label class=chk><input type=checkbox data-tech=codearts> 码道（CodeArts）代码智能体</label>
-    <label class=chk><input type=checkbox data-tech=aishell> AI Shell</label>
-  </div>
-  <div class=airow>
-    <label>匹配方式</label>
-    <select id=tech_mode class=inp style="max-width:170px">
-      <option value=all>全部命中</option><option value=any>命中其一</option><option value=off>不筛选</option>
-    </select>
-    <label>等环境</label><input id=tech_wait type=number min=1 max=60 class=inp style="max-width:80px"><span class=muted>分钟</span>
-    <button id=tech_save>保存筛选</button>
-    <button class=ghost id=tech_scan>刷新筛选</button>
-    <button class=ghost id=tech_run>跑一次（强制）</button>
-    <span class=muted id=tech_meta></span>
-  </div>
-  <div class=muted id=tech_cfg style="margin:6px 0 8px">读取中…</div>
-  <table id=techtab><thead><tr><th>案例</th><th>技术选型</th><th>入口</th><th>状态</th></tr></thead><tbody></tbody></table>
-  <div class=muted>选型取自「实验说明 · 技术选型」段落（与页面上的说明一致）。命中「开发者空间」的案例只有进体验版空间才能继续，程序会真的进去等码道 WebUI 就绪；只需要点【开始实践】的案例仍按停留 30 秒 + 点击处理。没有命中项就不做，也不会偷偷换成别的选型。</div>
-</div>
 <div class=card><h2>运行日志</h2><pre id=log></pre></div>
 <div class=muted id=foot></div>
 </div>
@@ -2915,37 +2997,6 @@ function load(){
     $('#vnc').href=location.origin+'/vnc.html?autoconnect=1&resize=scale';
   }).catch(function(e){ $('#stx').textContent='面板连不上容器'; });
 }
-var TECH_LABEL={devspace:'AI 开发者空间（体验版）',codearts:'码道（CodeArts）',aishell:'AI Shell'};
-function loadTech(){
-  fetch('/api/aidev',{cache:'no-store'}).then(function(r){return r.json()}).then(function(d){
-    var want=[]; (d.tech||[]).forEach(function(k){
-      var box=document.querySelector('[data-tech="'+k+'"]'); if(box){box.checked=true; want.push(TECH_LABEL[k]||k)}
-    });
-    document.querySelectorAll('[data-tech]').forEach(function(b){
-      if((d.tech||[]).indexOf(b.getAttribute('data-tech'))<0) b.checked=false });
-    $('#tech_mode').value=d.mode||'all';
-    $('#tech_wait').value=d.wait_min||20;
-    $('#tech_cfg').textContent='当前筛选：'+(want.join(' + ')||'不限')+'（'+({all:'全部命中',any:'命中其一',off:'不筛选'}[d.mode]||d.mode)+
-      '）· 案例池 '+(d.cases||[]).length+'，命中 '+(d.matched||[]).length+' 个 · 等环境上限 '+(d.wait_min||20)+' 分钟'+
-      (d.scanned_at?(' · 扫描于 '+d.scanned_at):'');
-    var rows=(d.cases||[]).map(function(c){
-      var hit=(d.matched||[]).indexOf(c.id)>=0;
-      return '<tr><td>'+esc((c.title||'').slice(0,34))+'<span class=muted> '+esc(c.id)+'</span></td><td class=wait>'+
-        esc((c.techs||[]).join(' + ')||'—')+'</td><td class=wait>'+(c.dev?'开发者空间':'开始实践')+
-        '</td><td class="'+(hit?'yes':'no')+'">'+(c.id===d.last?'上次选中':(hit?'可选':'跳过'))+'</td></tr>'}).join('');
-    $('#techtab tbody').innerHTML=rows||'<tr><td colspan=4 class=wait>还没扫描过，点「刷新筛选」</td></tr>';
-    $('#tech_meta').textContent=d.last?('上次选中 '+d.last+(d.last_at?(' @ '+d.last_at):'')):'';
-  }).catch(function(){});
-}
-$('#tech_save').onclick=function(){
-  var tech=[]; document.querySelectorAll('[data-tech]').forEach(function(b){ if(b.checked) tech.push(b.getAttribute('data-tech')) });
-  fetch('/api/aidev',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({tech:tech,mode:$('#tech_mode').value,wait_min:parseInt($('#tech_wait').value,10)||20})})
-    .then(function(r){return r.json()}).then(function(){ loadTech() });
-};
-$('#tech_scan').onclick=function(){ fetch('/aidev?list=1',{method:'POST'}).then(function(){ setTimeout(loadTech,3000) }) };
-$('#tech_run').onclick=function(){ fetch('/aidev?force=1',{method:'POST'}).then(function(){ loadTech(); load() }) };
-loadTech();
 function post(p){
   fetch(p,{method:'POST'}).then(function(r){return r.json()}).then(function(j){
     if(j && j.queued===false){ alert(j.reason||'已被拒绝') } else { load() }
