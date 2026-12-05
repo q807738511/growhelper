@@ -1,7 +1,13 @@
+# 运行数据与凭据：永远不要提交
 data/
+alert_config.json
+ai_config.json
+cookies.json
+gitcode_token
+.env
+
 wheelhouse/*
 !wheelhouse/.gitkeep
-.env
 __pycache__/
 *.pyc
 *.log
