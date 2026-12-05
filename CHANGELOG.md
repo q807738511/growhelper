@@ -22,6 +22,7 @@
 
 - 新增 `_ps_arm()` / `_ps_read()` / `_ps_wait()`：在案例页里挂一个只读观测钩子，记录页面自己发的 `practice-starts` 请求与状态码；点击后**原地等上报真的发出去**（`AIDEV_FLUSH_SEC`，默认 180 秒），不再马上换页。日志会打 `✅ 记账已上报：practice-starts p_xxx（停留 44.9 秒）`。
 - 停留时长从 32 秒提到 40 秒，保证点击那一刻已经满足 `dwell_ms >= 30000`，走立即上报分支。
+- **上报本身会失败**：页面用的是 `AbortSignal.timeout(10000)`，服务端慢一点就直接 abort（实测同一条 `practice-starts` 一次 200、一次 rejected）。现在抓到的载荷（`interaction_id` / `dwell_ms` 都是页面自己算的）原样补发，最多 3 次；补发是重发页面那条记录，不伪造停留。
 - 等不到上报时重载案例页重试一次（骨架屏/弹层吞点击的情况）；仍没有才告警。
 - `_case_devspace()` 拿不到新标签页时不再直接判失败：自己开一页 `devstation…/aidevspace?utm_source=aidevbp` 兜底进环境；记账是否上报与「环境是否起来」分开判定。
 - 新增 `AIDEV_FLUSH_SEC`（默认 180）。

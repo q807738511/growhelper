@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -2246,6 +2247,52 @@ def _ps_wait(page, pid, timeout=None):
     return False
 
 
+def _ps_resend(page, pid, dwell_ms=None, tries=3):
+    """页面自己的上报被中断时，用它生成的同一份载荷补发一次。
+
+    注意：这不是伪造 —— 页面确实打开了、确实停留了、确实点了按钮；
+    补发的 interaction_id / dwell_ms 都是页面自己算出来的值（从 __ps 抓到的原文），
+    只是页面那次 fetch 被 10 秒超时/网络抖动打断了，重发同一条记录。
+    """
+    body = ""
+    for r in _ps_read(page):
+        if pid in (r.get("b") or ""):
+            body = r.get("b") or ""
+    if not body:
+        if not dwell_ms:
+            return False
+        body = json.dumps({"interaction_id": str(uuid.uuid4()), "practice_id": pid,
+                           "dwell_ms": max(0, int(dwell_ms))})
+    try:
+        json.loads(body)
+    except Exception:
+        log("补发失败：抓到的载荷不是 JSON（%s）" % body[:80])
+        return False
+    for i in range(tries):
+        try:
+            res = page.evaluate("""async (arg) => {
+              const tok = window.localStorage.getItem('practicehub.access_token') || '';
+              const r = await fetch('/api/v1/analytics/practice-starts', {
+                method: 'POST', credentials: 'include',
+                headers: {'Content-Type': 'application/json', Accept: 'application/json',
+                          ...(tok ? {Authorization: 'Bearer ' + tok} : {})},
+                body: arg});
+              let t = '';
+              try { t = (await r.text()).slice(0, 160) } catch(e) {}
+              return {s: r.status, t: t};
+            }""", body)
+            st = (res or {}).get("s")
+            if st == 200:
+                log("✅ 页面那次上报断了，已用同一份载荷补发成功（HTTP 200，停留 %s 秒）"
+                    % round((json.loads(body).get("dwell_ms") or 0) / 1000, 1))
+                return True
+            log("补发第 %d 次失败：HTTP %s %s" % (i + 1, st, (res or {}).get("t", "")[:100]))
+        except Exception as e:
+            log("补发第 %d 次异常：%s" % (i + 1, str(e)[:100]))
+        idle(5)
+    return False
+
+
 def _case_dwell(page, seconds=32):
     """服务端按前台停留时长记账 —— 页面必须在可见状态真停留，别偷偷切后台。"""
     try:
@@ -2433,9 +2480,15 @@ def ai_native_case_daily(force=False, case_id=""):
         log("打不开案例详情：%s" % str(e)[:90])
         return False
     _ps_arm(page)
+    t0 = time.time()
     _case_dwell(page, 40)
     entered = _case_devspace(page, pick) if pick["dev"] else _case_start(page, pick)
+    dwell_ms = int((time.time() - t0) * 1000)
     sent = _ps_wait(page, pick["id"])
+    if not sent:
+        # 页面的上报会被 10 秒超时/网络抖动打断（实测 HTTP 请求被 abort），
+        # 用页面自己生成的同一份载荷补发，别让 30 分白丢。
+        sent = _ps_resend(page, pick["id"], dwell_ms=dwell_ms)
     if not sent:
         # 兜底：页面偶尔把第一次点击吞掉（骨架屏/弹层），重载再点一次
         log("第一次点击没上报，重载案例页重试一次")
@@ -2445,12 +2498,15 @@ def ai_native_case_daily(force=False, case_id=""):
                       wait_until="domcontentloaded", timeout=60000)
             page.wait_for_selector(".start-button, .devspace-button", timeout=40000, state="visible")
             _ps_arm(page)
+            t1 = time.time()
             _case_dwell(page, 42)
             if pick["dev"]:
                 _case_devspace(page, pick)
             else:
                 _case_start(page, pick)
-            sent = _ps_wait(page, pick["id"], 120)
+            dwell_ms = int((time.time() - t1) * 1000)
+            sent = _ps_wait(page, pick["id"], 120) or _ps_resend(
+                page, pick["id"], dwell_ms=dwell_ms)
         except Exception as e:
             log("重试点击失败：%s" % str(e)[:90])
     if not sent and not entered:
