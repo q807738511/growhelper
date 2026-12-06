@@ -1,0 +1,11 @@
+services:
+  growhelper:
+    image: q807738511/growhelper:0.3.4
+    container_name: growhelper
+    restart: unless-stopped
+    network_mode: host      # 出口 IP 稳定 + 可直连同机 OneBot
+    shm_size: "1gb"         # Chromium 需要
+    environment:
+      VNC_PASS: "changeme"  # 远程桌面密码，务必改掉
+    volumes:
+      - ./data:/app/data    # 登录态 / 配置 / 日志

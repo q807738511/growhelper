@@ -15,13 +15,32 @@
 
 ### 方式一：Docker Compose（推荐）
 
-```bash
-git clone https://git.enged.top/enged/growhelper.git
-cd growhelper
+不用克隆仓库，一个文件就能起：
 
-cp .env.example .env        # 至少把 VNC_PASS 改掉，默认密码 changeme
-docker compose up -d        # 直接拉取已发布镜像
+```bash
+mkdir -p ~/growhelper && cd ~/growhelper
+
+cat > docker-compose.yml <<'EOF'
+services:
+  growhelper:
+    image: q807738511/growhelper:0.3.4
+    container_name: growhelper
+    restart: unless-stopped
+    network_mode: host      # 出口 IP 稳定 + 可直连同机 OneBot
+    shm_size: "1gb"         # Chromium 需要
+    environment:
+      VNC_PASS: "changeme"  # 远程桌面密码，务必改掉
+    volumes:
+      - ./data:/app/data    # 登录态 / 配置 / 日志
+EOF
+
+# 改掉远程桌面密码
+sed -i 's/VNC_PASS: "changeme"/VNC_PASS: "换成你的密码"/' docker-compose.yml
+
+docker compose up -d
 ```
+
+只有 `VNC_PASS` 一个必填项。其余参数（端口、跑任务的时间、AI 案例选型、告警渠道、模型接入）都有代码默认值，或者直接在控制台的「系统管理」页里配，保存后写进 `data/`，重建容器也不丢。
 
 ### 方式二：docker pull + docker run
 
@@ -96,6 +115,7 @@ Authorization: Bearer <token>
 2. **注意需要绑定 GitCode 和 GitHub**，否则 Star / Issue 类任务不会记账。
 3. **VNC 打开是黑屏 / 一直断线**：先在容器内确认 `Xvfb :99`、`x11vnc 127.0.0.1:5911`、`websockify 127.0.0.1:8898` 三个进程都在；再确认访问的是 `8799` 而不是 `8898`。
 4. **会不会被判成机器人**：浏览器有头、真实 UA、真实交互，节奏按人的方式。但这毕竟是自动化操作账号，风险自负，见免责声明。
+5. **同一台机器跑第二个实例**：默认端口是固定的，会互相抢占。加 `BOX_PORT`、`VNC_PORT`、`VNC_RFB_PORT` 三个环境变量错开（例如 `8800 / 8900 / 5912`），否则启动时报 `x11vnc 端口 5911 被占用`。
 
 
 ## 免责声明
