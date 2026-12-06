@@ -42,6 +42,8 @@
 - 新增「数据目录与安全」段：列出 `data/` 下四类凭据文件，说明镜像内 `/app/data` 为空、仓库与文档内不含账号与令牌。
 - `.gitignore` 显式列出 `alert_config.json` / `ai_config.json` / `cookies.json` / `gitcode_token`，防止有人把配置拷到仓库根目录后误提交。
 - 变更日志里的账号名替换为 `<账号>`；全仓与 git 历史重扫，无令牌、内网 IP、QQ 号残留。
+- 安装方式一改为自包含 compose（不再 `git clone`）：一个 `docker-compose.yml` + `docker compose up -d` 即可，只需改 `VNC_PASS`。告警与模型接入直接在控制台配，写进 `data/*.json`，重建容器自动恢复。
+- 仓库里的 `docker-compose.yml` 换成同一份精简版（只有 `BOX_PORT` / `VNC_PASS`）；原来那份全量 env + `build:` 的保留为 `docker-compose.build.yml`，供自建镜像使用。
 
 ## [0.3.3] — 2026-12-05
 

@@ -1,42 +1,12 @@
 services:
   growhelper:
-    # 已发布镜像；改了源码想自己构建就用 docker compose up -d --build
-    image: ${IMAGE:-q807738511/growhelper:0.3.4}
-    build:
-      context: .
+    image: q807738511/growhelper:0.3.4
     container_name: growhelper
     restart: unless-stopped
-    # host 网络：保证浏览器出口 IP 稳定，并可直接访问同机的 OneBot 等服务
-    network_mode: host
-    shm_size: "1gb"
+    network_mode: host      # 出口 IP 稳定 + 可直连同机 OneBot
+    shm_size: "1gb"         # Chromium 需要
     environment:
-      VNC_PASS: ${VNC_PASS:-changeme}
-      # VNC 只在容器内监听，对外统一走 BOX_PORT：/console 控制台、/vnc.html 远程桌面
-      VNC_PORT: "8898"
-      BOX_PORT: "8799"
-      PUBLIC_URL: ${PUBLIC_URL:-http://127.0.0.1:8799}
-      BOX_DEBUG: "0"
-      KEEPALIVE_MIN: "5"
-      RUN_AT: "00:10"
-      PRACTICE_WAIT_MIN: "10"
-      SUMMARY_MIN: "10"
-      COOKIE_REFRESH_MIN: "10"
-      DO_DEVSPACE: "1"
-      DO_STAR: "1"
-      DO_AIDEV: "1"
-      AIDEV_TECH: ${AIDEV_TECH:-devspace,codearts}
-      AIDEV_TECH_MODE: ${AIDEV_TECH_MODE:-all}
-      AIDEV_WAIT_MIN: ${AIDEV_WAIT_MIN:-20}
-      AIDEV_FLUSH_SEC: ${AIDEV_FLUSH_SEC:-180}
-      # 告警：onebot / wecom / feishu / serverchan / bark / ntfy / json
-      ALERT_KIND: ${ALERT_KIND:-json}
-      ALERT_WEBHOOK: ${ALERT_WEBHOOK:-}
-      ONEBOT_BASE: ${ONEBOT_BASE:-http://127.0.0.1:3000}
-      ONEBOT_TOKEN: ${ONEBOT_TOKEN:-}
-      ONEBOT_TARGET: ${ONEBOT_TARGET:-}
-      ONEBOT_TYPE: ${ONEBOT_TYPE:-private}
-      GITCODE_TOKEN: ${GITCODE_TOKEN:-}
-      SCREEN: "1600x1000x24"
-      TZ: Asia/Shanghai
+      BOX_PORT: "8799"      # 控制台 / VNC 对外端口
+      VNC_PASS: "changeme"  # 远程桌面密码，务必改掉
     volumes:
-      - ./data:/app/data
+      - ./data:/app/data    # 登录态 / 配置 / 日志

@@ -29,6 +29,7 @@ services:
     network_mode: host      # 出口 IP 稳定 + 可直连同机 OneBot
     shm_size: "1gb"         # Chromium 需要
     environment:
+      BOX_PORT: "8799"      # 控制台 / VNC 对外端口
       VNC_PASS: "changeme"  # 远程桌面密码，务必改掉
     volumes:
       - ./data:/app/data    # 登录态 / 配置 / 日志
@@ -40,7 +41,9 @@ sed -i 's/VNC_PASS: "changeme"/VNC_PASS: "换成你的密码"/' docker-compose.y
 docker compose up -d
 ```
 
-只有 `VNC_PASS` 一个必填项。其余参数（端口、跑任务的时间、AI 案例选型、告警渠道、模型接入）都有代码默认值，或者直接在控制台的「系统管理」页里配，保存后写进 `data/`，重建容器也不丢。
+只有 `VNC_PASS` 一个必填项。`BOX_PORT` 写了就是显式声明控制台端口（默认也是 8799），改它就和 `http://<host>:<端口>/console` 对上。
+
+其余参数（跑任务的时间、AI 案例选型、告警渠道、模型接入）都有代码默认值，或者直接在控制台的「系统管理」页里配，保存后写进 `data/`，重建容器也不丢。
 
 ### 方式二：docker pull + docker run
 
@@ -91,7 +94,7 @@ docker run -d --name growhelper \
 
 新版本可以直接在控制台的「系统管理 → 告警 / 通知推送」里图形化配置（渠道、接口地址、Token、目标、群聊/私聊），保存即生效，不用重建容器。
 
-也可以在 `.env` 里配（控制台保存的值优先）：
+也可以直接用环境变量传入（控制台保存的值优先，写在 `data/alert_config.json` 里的会覆盖环境变量）：
 
 ```bash
 ALERT_KIND=onebot
