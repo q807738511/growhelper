@@ -7,6 +7,43 @@
 
 ---
 
+## [0.3.5] — 2026-12-08
+
+### 修复：两项「Agent 开发实践中心」周任务连续两周不记账
+
+**现象**：周任务里 `每周 Star 一个 Agent 开发实践中心代码仓`（50 分）与 `每周给 Agent 开发实践中心代码仓提 Issue`（60 分）从 12-07 起每天报未完成。日志里 Star 那一步显示 `已 Star agent-best-practices/xxx（star_count=…），等平台核对`，12 分钟后又变成 `没到账（平台核对有延迟）` —— 星标动作是真的成功了，看起来像平台慢，其实是两个独立故障。
+
+**根因一（Star）**：平台是按「当前绑定的 GitCode 账号」去核对星标的。`GET https://hands-on-agent.developer.huaweicloud.com/api/binding/status` 实测回 `{"binding":null,"bound":false}` —— **绑定被平台侧静默解除了**（页面 `visibilitychange` 会在后台强制复核，GitCode 授权一旦被判失效就自动解绑）。绑定没了，星标再正确也没有账号可核对，所以永远不到账。重新走一次 OAuth 授权后，同一个任务在 1 分钟内就变成 `is_finish=true`、50 分立刻到账。
+
+**根因二（Issue）**：`gitcode()` 的签名是 `gitcode(path, method="GET")`，而提 Issue 的调用是 `gitcode("/repos/<repo>/issues", "POST", {"title":…, "body":…})` —— 三个位置参数，每次都抛 `TypeError: gitcode() takes from 1 to 2 positional arguments but 3 were given`，被 `weekly_agent_tasks()` 的 `except` 吞成一行「每周 Issue 异常」。**这条任务从写出来那天起就没真正执行过一次**，与绑定无关。
+
+**改法**：
+
+- `gitcode(path, method="GET", body=None)`：带 body 时按 JSON 提交并补 `Content-Type`，超时 20 → 25 秒。
+- 新增 `hoa_page()` / `hoa_json()` / `hoa_binding()` / `hoa_hw_user()`：在 hands-on-agent 站点内查绑定状态与华为账号信息。
+- 新增 `agent_bind_gitcode()`：绑定缺失就**自动重绑** —— 取 `hw_account_name` + `hw_domain_id` 拼出 `/oauth/gitcode/authorize?...`，在容器浏览器里打开，命中 `Authorize` / `同意授权` 就点，绑成功后写日志 `✅ GitCode 已绑定：qq_xxx（时间）`。GitCode 网页登录态本身失效时**不猜密码**，直接报 `需要人工在远程桌面登录 gitcode.com`。
+- 两项周任务开头都先 `agent_bind_gitcode()`；失败就推一条告警并退出，不再假装「平台延迟」。
+- Star / Issue 完成后如果仍不到账，会再查一次绑定：若绑定又掉了，日志明确写「动作已成功，但绑定掉了，下次跑会自动重绑」，不再误导。
+- 新增排查接口 `POST /bind[?force=1]`：直接返回 `{ok, msg, bound, gitcode_username, bound_at}`，`force=1` 强制重绑一次。
+
+### 修复：日任务「体验AI云原生实践案例」遇到瞬时网络错误直接判死
+
+**现象**：12-08 00:11 日志 `打不开案例详情：Page.goto: net::ERR_NETWORK_CHANGED at https://aidevbp.developer.huaweicloud.com/practices`，30 分白丢。`ERR_NETWORK_CHANGED` 是出口链路切换（容器 host 网络 + 代理重连）打出来的瞬时错误，同一秒重试就能过。
+
+**改法**：新增 `goto_retry()`，只对瞬时网络错误（`ERR_NETWORK_CHANGED` / `ERR_NET_*` / `ERR_CONNECTION_*` / `ERR_HTTP2_*` / `ERR_TIMED_OUT` 等）重试 3 次、间隔 6 秒；其它错误（含页面被关）不重试、直接抛。案例详情页改用 `goto_retry()`，失败后进「待确认复查」队列。
+
+### 修复：watchdog 触发时自身报错、且不告诉你在哪一步卡住
+
+**现象**：`04:49:12 主循环已 252 秒无进展 → 退出进程` 紧跟一行 `cookie 落盘失败：Cannot switch to a different thread`。
+
+**根因**：watchdog 跑在独立线程里，却调用了 `dump_cookies(_CTX)` —— Playwright 同步 API 不允许跨线程，greenlet 直接抛错。cookie 本来每 5 分钟落盘一次，这一步既没意义又刷错误日志。
+
+**改法**：watchdog 不再碰 Playwright，直接 `os._exit(1)`；新增 `mark(step)`，保活各阶段（探活 / 任务列表 / 鸿蒙任务 / 汇总面板 / cookie 续期 / cookie 落盘 / 待确认复查）与长流程都打点，卡死时日志变成 `主循环已 N 秒无进展（卡在：cookie 落盘）`，下次能直接定位。
+
+### 变更：探活日志不再每失败一次就报「掉登录」
+
+`probe_alive()` 原来每次瞬时 401 都打一行 `探活 1/3 仍未登录`，日志看着像天天掉线，其实下一轮就恢复了（实测 04:55、06:55、08:56 那几次都是这种）。现在只在**全部尝试都失败**时打一行 `探活 3 次均失败：…`，真正的掉登录仍照旧进入自愈流程。
+
 ## [0.3.4] — 2026-12-05
 
 ### 新增：控制台改成顶栏 + 四页，加「故障切换」和「系统管理」

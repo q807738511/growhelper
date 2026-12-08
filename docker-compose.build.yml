@@ -1,7 +1,7 @@
 services:
   growhelper:
     # 已发布镜像；改了源码想自己构建就用 docker compose up -d --build
-    image: ${IMAGE:-q807738511/growhelper:0.3.4}
+    image: ${IMAGE:-q807738511/growhelper:0.3.5}
     build:
       context: .
     container_name: growhelper

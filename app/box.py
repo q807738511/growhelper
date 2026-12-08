@@ -38,7 +38,7 @@ PRACTICE_PAGE = HARMONY + "cloud/version-select"
 HANDS_ON = "https://hands-on-agent.developer.huaweicloud.com/#tasks"
 BASE = "https://grow-dataset.developer.huaweicloud.com/api/v1/hdgrowservice"
 
-VERSION = "0.3.4"
+VERSION = "0.3.5"
 PORT = int(os.getenv("BOX_PORT", "8799"))
 VNC_PORT = os.getenv("VNC_PORT", "8898")
 # noVNC/websockify 只在容器内监听（host 网络下绑 127.0.0.1 = 仅本机可达），对外统一走 BOX_PORT
@@ -89,25 +89,33 @@ LAST_COOKIE = {"t": 0.0}
 LAST_CK = {"n": None, "missing": []}
 KEEPALIVE_HINT = {"t": 0.0}
 WATCH = {"beat": time.time()}
+STEP = {"name": ""}
 
 
 def beat():
     WATCH["beat"] = time.time()
 
 
+def mark(name):
+    """给 watchdog 留个「现在卡在哪一步」的线索。"""
+    STEP["name"] = name
+    WATCH["beat"] = time.time()
+
+
 def watchdog():
-    """主循环卡死时（例如 Playwright 调用无超时挂住）主动退出，让容器重启自愈。"""
+    """主循环卡死时（例如 Playwright 调用无超时挂住）主动退出，让容器重启自愈。
+
+    ★这里跑在独立线程里，绝不能碰 Playwright：0.3.4 在这里调了 dump_cookies，
+      每次触发都是 `cookie 落盘失败：Cannot switch to a different thread`。
+      cookie 本来每轮保活都会落盘，这里直接退出即可。
+    """
     limit = int(os.getenv("STALL_LIMIT_SEC", "240"))
     while True:
         time.sleep(20)
         idle_for = time.time() - WATCH["beat"]
         if idle_for > limit:
-            log("主循环已 %d 秒无进展（疑似 Playwright 调用挂住）→ 退出进程让容器重启" % idle_for)
-            try:
-                if _CTX is not None:
-                    dump_cookies(_CTX)
-            except Exception:
-                pass
+            log("主循环已 %d 秒无进展（卡在：%s，疑似 Playwright 调用挂住）→ 退出进程让容器重启"
+                % (idle_for, STEP["name"] or "未知"))
             os._exit(1)
 
 GM_SHIM = r"""
@@ -353,6 +361,23 @@ def pump_jobs():
             try:
                 ok = auto_relogin(force=bool(job.get("force")))
                 out = {"ok": bool(ok), "state": STATE.get("state"), "points": STATE.get("points")}
+            except Exception as e:
+                out = {"ok": False, "error": str(e)[:200]}
+            finally:
+                BUSY = False
+            with JOB_CV:
+                job["result"] = out
+                job["done"] = True
+                JOB_CV.notify_all()
+            continue
+        if job.get("kind") == "bind":
+            BUSY = True
+            try:
+                ok, msg = agent_bind_gitcode(force=bool(job.get("force")))
+                bound, b = hoa_binding()
+                out = {"ok": bool(ok), "msg": msg, "bound": bound,
+                       "gitcode_username": (b or {}).get("gitcode_username"),
+                       "bound_at": (b or {}).get("bound_at")}
             except Exception as e:
                 out = {"ok": False, "error": str(e)[:200]}
             finally:
@@ -630,6 +655,36 @@ def safe_url(page):
         return "page? %s" % e
 
 
+# 打开页面时可能撞上的瞬时网络错误：容器出口抖动、网关切换、HTTP/2 连接被重置。
+# 这些重试就能过，不该让整个任务判死（0.3.4 的「体验AI云原生实践案例」就这么丢过分）。
+NET_TRANSIENT = ("ERR_NETWORK_CHANGED", "ERR_NET_", "ERR_CONNECTION_",
+                 "ERR_HTTP2_", "ERR_TIMED_OUT", "ERR_NAME_", "ERR_INTERNET_",
+                 "ERR_SOCKET_", "ERR_EMPTY_RESPONSE", "net::")
+
+
+def _net_transient(err):
+    s = str(err)
+    return any(k in s for k in NET_TRANSIENT)
+
+
+def goto_retry(page, url, tries=3, timeout=60000, wait_until="domcontentloaded", gap=6):
+    """打开页面，瞬时网络错误就重试。返回 (ok, 最后一次错误文本)。"""
+    err = ""
+    for i in range(1, tries + 1):
+        try:
+            page.goto(url, wait_until=wait_until, timeout=timeout)
+            return True, ""
+        except Exception as e:
+            err = str(e)[:140]
+            if "has been closed" in err or "Target page" in err:
+                raise BrowserDead(err)
+            if i >= tries or not _net_transient(err):
+                break
+            log("打开页面失败（%d/%d）：%s → %d 秒后重试" % (i, tries, err[:80], gap))
+            idle(gap)
+    return False, err
+
+
 def ensure_pages():
     """用户可能关掉标签页，缺了就地补一张。"""
     for key, url in (("grow", GROW), ("harm", HARMONY)):
@@ -689,10 +744,15 @@ def mark_daily_done(day):
 
 def probe_alive(tries=3, gap=4):
     """探活。掉登录必须「连续多次、且每次都重新导航后才仍 401」才认定，
-    否则一次瞬时 401（网关抖动 / cookie 轮换竞态）会误报成掉登录。"""
+    否则一次瞬时 401（网关抖动 / cookie 轮换竞态）会误报成掉登录。
+
+    只有全部尝试都失败才写日志：0.3.4 每次瞬时 401 都打一行「探活 1/3 仍未登录」，
+    日志里看着像天天掉登录，实际下一轮就恢复了。
+    """
     ensure_pages()
     page = PAGES["grow"]
     last = None
+    fails = 0
     for attempt in range(1, max(1, tries) + 1):
         try:
             return grow_info()
@@ -700,12 +760,12 @@ def probe_alive(tries=3, gap=4):
             raise
         except AuthExpired as e:
             last = e
-            log("探活 %d/%d 仍未登录：%s" % (attempt, tries, str(e)[:120]))
+            fails += 1
         except Exception as e:
             if "has been closed" in str(e) or "Target page" in str(e):
                 raise BrowserDead(str(e))
             last = e
-            log("探活 %d/%d 异常：%s" % (attempt, tries, str(e)[:110]))
+            fails += 1
         if attempt >= tries:
             break
         try:
@@ -717,6 +777,7 @@ def probe_alive(tries=3, gap=4):
                 raise BrowserDead(str(e))
             log("探活页导航失败：%s" % str(e)[:90])
         idle(gap)
+    log("探活 %d 次均失败：%s" % (fails or max(1, tries), str(last)[:120]))
     if isinstance(last, AuthExpired):
         raise last
     raise last if isinstance(last, Exception) else AuthExpired("未知原因")
@@ -1619,15 +1680,24 @@ def _gtoken():
         return ""
 
 
-def gitcode(path, method="GET"):
+def gitcode(path, method="GET", body=None):
+    """GitCode OpenAPI v5。body 非空时按 JSON 提交（提 Issue / 评论都要它）。
+
+    0.3.4 及以前这里少了 body 参数，`gitcode(..., "POST", {...})` 会直接抛
+    TypeError 被上层吞成「每周 Issue 异常」，导致 #issue_feedback_practice_repo 从来没跑过。
+    """
     tok = _gtoken()
     if not tok:
         return None
-    req = urllib.request.Request(GITCODE_API + path, method=method,
-                                 headers={"PRIVATE-TOKEN": tok,
-                                          "Accept": "application/json"})
+    data = None
+    headers = {"PRIVATE-TOKEN": tok, "Accept": "application/json"}
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(GITCODE_API + path, data=data, method=method,
+                                 headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with urllib.request.urlopen(req, timeout=25) as r:
             raw = r.read()
             return json.loads(raw) if raw.strip() else True
     except Exception as e:
@@ -2586,12 +2656,15 @@ def ai_native_case_daily(force=False, case_id=""):
         % (pick["title"][:40], pick["id"], "+".join(pick["techs"]) or "无",
            "开发者空间" if pick["dev"] else "开始实践"))
 
+    ok_open, open_err = goto_retry(page, "%s/practices/%s" % (AIDEV, pick["id"]), tries=3)
+    if not ok_open:
+        log("打不开案例详情（已重试）：%s" % open_err[:100])
+        pending_set("ai_native_daily_case", "体验AI云原生实践案例", minutes=90)
+        return False
     try:
-        page.goto("%s/practices/%s" % (AIDEV, pick["id"]),
-                  wait_until="domcontentloaded", timeout=60000)
         page.wait_for_selector(".start-button, .devspace-button", timeout=40000, state="visible")
     except Exception as e:
-        log("打不开案例详情：%s" % str(e)[:90])
+        log("打不开案例详情（按钮没出现）：%s" % str(e)[:90])
         return False
     _ps_arm(page)
     t0 = time.time()
@@ -2649,6 +2722,118 @@ def ai_native_case_daily(force=False, case_id=""):
 
 HOA_ORG = os.getenv("HOA_ORG", "agent-best-practices")
 AGENT_STATE = DATA / "agent_weekly.json"
+HOA = "https://hands-on-agent.developer.huaweicloud.com"
+
+
+def hoa_page():
+    """hands-on-agent 的常驻页（绑定状态、实践任务卡都在这站上查）。"""
+    page = PAGES.get("hoa")
+    try:
+        if page is not None and not page.is_closed():
+            return page
+    except Exception:
+        pass
+    if _CTX is None:
+        raise BrowserDead("浏览器还没起来")
+    fresh = _CTX.new_page()
+    fresh.goto(HOA + "/#tasks", wait_until="domcontentloaded", timeout=60000)
+    PAGES["hoa"] = fresh
+    return fresh
+
+
+def hoa_json(page, path, method="GET", body=None):
+    r = inpage(page, HOA + path, method, body)
+    try:
+        return json.loads(r["text"])
+    except Exception:
+        raise RuntimeError("非 JSON HTTP %s %s @ %s"
+                           % (r["status"], (r["text"] or "")[:90], path))
+
+
+def hoa_binding(page=None):
+    """(bound, binding dict)。平台的两项周任务只有「GitCode 已绑定」才可能记账。"""
+    page = page or hoa_page()
+    try:
+        j = hoa_json(page, "/api/binding/status")
+    except Exception as e:
+        log("查 GitCode 绑定状态失败：%s" % str(e)[:90])
+        return False, {}
+    return bool(j.get("bound")), (j.get("binding") or {})
+
+
+def hoa_hw_user(page):
+    """从 /api/islogin 取华为账号名与 domain_id（GitCode 授权 URL 必填）。"""
+    try:
+        r = inpage(page, HOA + "/api/islogin")
+        t = (r.get("text") or "").strip()
+        i, j = t.find("("), t.rfind(")")
+        if i >= 0 and j > i:
+            t = t[i + 1:j]
+        d = json.loads(t)
+        return d.get("username") or "", d.get("domainId") or ""
+    except Exception:
+        return "", ""
+
+
+AUTH_BTN_SEL = ("button:has-text('Authorize')", "text=Authorize",
+                "button:has-text('同意授权')", "text=同意授权",
+                "button:has-text('授权')")
+
+
+def agent_bind_gitcode(force=False):
+    """确保 hands-on-agent 侧 GitCode 绑定存在，丢了就自动走一次 OAuth 重绑。
+
+    踩过的坑（0.3.4 周 Star 连续两周不记账的真因）：平台后台会强制复核绑定
+    （页面 visibilitychange 也复检），GitCode 授权被判失效就静默解绑
+    （/api/binding/status → bound:false）。此时星标动作本身是成功的，只是平台
+    没有可核对的账号 —— 日志只显示「平台核对有延迟」，极易误判成延迟。
+    """
+    page = hoa_page()
+    bound, b = hoa_binding(page)
+    if bound and not force:
+        return True, "已绑定 %s" % (b.get("gitcode_username") or "?")
+    acct, dom = hoa_hw_user(page)
+    if not acct:
+        return False, "取不到当前华为账号（/api/islogin 无 username）"
+    url = "%s/oauth/gitcode/authorize?hw_account_name=%s" % (HOA, quote(acct))
+    if dom:
+        url += "&hw_domain_id=%s" % quote(dom)
+    log("GitCode 绑定%s → 自动发起授权（华为账号 %s）"
+        % ("需重新授权" if bound else "缺失（平台已静默解绑）", acct))
+    if _CTX is None:
+        return False, "浏览器还没起来"
+    oauth = _CTX.new_page()
+    try:
+        oauth.goto(url, wait_until="domcontentloaded", timeout=60000)
+        for i in range(30):
+            idle(2)
+            ok, b2 = hoa_binding(page)
+            if ok:
+                log("✅ GitCode 已绑定：%s（%s）"
+                    % (b2.get("gitcode_username") or "?", b2.get("bound_at") or ""))
+                return True, "已绑定 %s" % (b2.get("gitcode_username") or "?")
+            u = oauth.url or ""
+            if "gitcode.com/login" in u:
+                return False, "GitCode 网页登录态失效，需要人工在远程桌面登录 gitcode.com"
+            for sel in AUTH_BTN_SEL:
+                try:
+                    el = oauth.locator(sel).first
+                    if el.count() and el.is_visible():
+                        el.click(timeout=6000)
+                        log("已点击 GitCode 授权按钮（%s）" % sel)
+                        break
+                except Exception:
+                    continue
+        return False, "OAuth 走完后仍未绑定（末页 %s）" % (oauth.url or "")[:100]
+    except BrowserDead:
+        raise
+    except Exception as e:
+        return False, "授权流程异常：%s" % str(e)[:100]
+    finally:
+        try:
+            oauth.close()
+        except Exception:
+            pass
 
 
 def _agent_repos():
@@ -2707,6 +2892,14 @@ def agent_star_weekly():
     if not _gtoken():
         notify("agent", "每周 Star 任务缺 GitCode 令牌，做不了", once_key="agent-token")
         return False
+    # 平台是按「当前绑定的 GitCode 账号」去核对星标的：绑定被静默解除时，
+    # 星标动作照样成功但永远不记账，所以每次先确认绑定。
+    ok_bind, bind_msg = agent_bind_gitcode()
+    if not ok_bind:
+        notify("agent", "每周 Star：GitCode 绑定不可用（%s）；恢复绑定前平台不会记账" % bind_msg,
+               once_key="agent-bind")
+        return False
+    log("GitCode 绑定：%s" % bind_msg)
     repos = _agent_repos()
     if not repos:
         log("拿不到 agent-best-practices 的仓列表")
@@ -2731,6 +2924,8 @@ def agent_star_weekly():
     if _wait_grow("star_practice_repo"):
         log("✅ 每周 Star 50 分已到账（%s）" % tgt["full"])
         return True
+    if not hoa_binding()[0]:
+        log("⚠️ 星标本身成功，但 GitCode 绑定又掉了（平台没有可核对的账号），下次跑会自动重绑")
     log("已 Star 但 12 分钟内没到账（平台核对有延迟），下次跑会再查")
     return False
 
@@ -2747,6 +2942,12 @@ def agent_issue_weekly():
     if not _gtoken():
         notify("agent", "每周 Issue 任务缺 GitCode 令牌，做不了", once_key="agent-token")
         return False
+    ok_bind, bind_msg = agent_bind_gitcode()
+    if not ok_bind:
+        notify("agent", "每周 Issue：GitCode 绑定不可用（%s）；恢复绑定前平台不会记账" % bind_msg,
+               once_key="agent-bind")
+        return False
+    log("GitCode 绑定：%s" % bind_msg)
     repos = _agent_repos()
     if not repos:
         return False
@@ -2795,6 +2996,8 @@ def agent_issue_weekly():
     if _wait_grow("issue_feedback_practice_repo", minutes=15):
         log("✅ 每周 Issue 60 分已到账")
         return True
+    if not hoa_binding()[0]:
+        log("⚠️ Issue 已提交成功，但 GitCode 绑定又掉了（平台没有可核对的账号），下次跑会自动重绑")
     log("Issue 已提，但 15 分钟内没到账（平台核对有延迟），下次跑会再查")
     return False
 
@@ -3021,10 +3224,13 @@ def run_daily(today, force=False):
 
 
 def keepalive():
+    mark("探活")
     info = probe_alive()
     pts = info.get("total_points")
+    mark("任务列表")
     api(PAGES["grow"], BASE + "/user/tasks", "POST",
         {"show": True, "biz_type": "opc", "page_no": 1, "page_size": 50})
+    mark("鸿蒙任务")
     try:
         harmony_tasks()
     except AuthExpired:
@@ -3034,6 +3240,7 @@ def keepalive():
     except Exception as e:
         log("鸿蒙接口异常（不影响保活）：%s" % e)
     if time.time() - LAST_SUMMARY["t"] >= SUMMARY_MIN * 60:
+        mark("汇总面板")
         try:
             if refresh_summary() == "auth":
                 raise AuthExpired("汇总任务时 401")
@@ -3049,12 +3256,15 @@ def keepalive():
     STATE.update(points=pts, user=info.get("domain_name"), state="live",
                  last=time.strftime("%Y-%m-%d %H:%M:%S"))
     if time.time() - LAST_COOKIE["t"] >= COOKIE_REFRESH_MIN * 60:
+        mark("cookie 续期")
         n = refresh_cookies()
         LAST_COOKIE["t"] = time.time()
         if n:
             log("cookie 滑动续期：%d 个（expires → +30 天）" % n)
+    mark("cookie 落盘")
     cookie_watch()
     dump_cookies(_CTX)
+    mark("待确认复查")
     try:
         pending_check()
     except AuthExpired:
@@ -3531,6 +3741,17 @@ class Handler(BaseHTTPRequestHandler):
                 JOBS.append({"kind": "practice", "result": None, "done": False})
                 JOB_CV.notify_all()
             self._send('{"queued":true,"note":"云端实践：体验版 → WebUI 建项目（会真跑，约 3-10 分钟）"}')
+            return
+        if self.path.startswith("/bind"):
+            # 排查用：直接看 / 修 hands-on-agent 的 GitCode 绑定（周任务记账的前置条件）
+            force = "force=1" in self.path
+            with JOB_CV:
+                JOBS.append({"kind": "bind", "force": force, "result": None, "done": False})
+                JOB_CV.notify_all()
+            self._send(json.dumps({"queued": True,
+                                   "note": "查 GitCode 绑定%s；缺失会自动走一次 OAuth 授权"
+                                           % ("（强制重绑）" if force else "")},
+                                  ensure_ascii=False))
             return
         if self.path.startswith("/weekly"):
             with JOB_CV:
