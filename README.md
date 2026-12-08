@@ -23,7 +23,7 @@ mkdir -p ~/growhelper && cd ~/growhelper
 cat > docker-compose.yml <<'EOF'
 services:
   growhelper:
-    image: q807738511/growhelper:0.3.4
+    image: q807738511/growhelper:latest
     container_name: growhelper
     restart: unless-stopped
     network_mode: host      # 出口 IP 稳定 + 可直连同机 OneBot
@@ -48,7 +48,7 @@ docker compose up -d
 ### 方式二：docker pull + docker run
 
 ```bash
-docker pull q807738511/growhelper:0.3.4
+docker pull q807738511/growhelper:latest
 
 mkdir -p ~/growhelper/data && cd ~/growhelper
 
