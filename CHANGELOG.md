@@ -7,6 +7,70 @@
 
 ---
 
+## [0.3.6] — 2026-12-14
+
+### 新增：月任务「在开发者作品展览馆中发布作品」（200 分/月），默认手动
+
+成长中心这条任务在页面上是「自己点【去完成】」，没有可直调的接口：作品展览馆的发布接口
+（`/open-api-public/v1/gallery/works`）要 STS 临时凭证（账号 AK/SK + 一次性自委托 `SELF_VERIFY`），
+网页侧 `open-web-user` 只有只读接口（发作品那几个路径实测 404）。真实链路只有一条：
+作品展览馆 `submit-guide` →「立即生成作品」→ devstation 的 **AI Shell**，在对话里装 skill 并让 AI 把作品发出去。
+
+**做法**：`gallery_publish_monthly()` 走这条对话链路 —— 在 AI Shell 里下一条「单文件 HTML+CSS+JS、
+两分钟内能做出来」的生成指令（题目由控制台配的 AI 出，没配就用内置模板，并避开自己已有作品名以防重复检测），
+识别到 `localhost:8000` / `README` / `git init` 这类产出信号后自动发装 skill 命令
+（`npx skills add … --skill huawei-cloud-publish-work-to-gallery`）和发布指令，遇到 AI 给出的
+GitCode 授权链接就自己开新标签页点授权再回话，遇到「请回复序号」自动回 `1`，最后按
+`发布成功 / 已发布至` 判定，并回查成长中心任务状态确认到账。
+
+**默认不动手**：`data/gallery_conf.json` 的 `mode` 默认 `manual`，日任务跑到这一步只写一行日志跳过。
+控制台「系统管理 → 运行控制」新增**月任务**一行：下拉 `手动（默认）/ 自动` + 「立即跑一次」
+（不受开关限制，点一下强制跑一轮）。配置走 `GET/POST /api/gallery`，保存即生效、重启从文件恢复。
+
+### 修复：AI 云原生案例日任务跨周后连续报未完成
+
+**现象**：12-14（周一）的日任务跑完后仍报「体验AI云原生实践案例」未完成；手动点「重试」也是同样结果。
+日志里两个不同的失败交替出现：
+
+```
+09:27:37 点【开始实践】没开出新标签页：Timeout 25000ms exceeded while waiting for event "page"
+09:31:09 补发第 1/2/3 次失败：HTTP 401 {"code":"UNAUTHORIZED","message":"Authentication required"}
+09:35:15 补发 3 次全部 HTTP 504 Gateway Time-out
+09:40:15 打不开案例详情（按钮没出现）：Page.wait_for_selector: Timeout 40000ms exceeded
+```
+
+**根因一：实践中心后端在整段抖动，旧代码一次失败就放弃。** 同一时刻横向比对：鸿蒙实践中心 `200/0.29s`、
+hands-on-agent `200/0.68s`、作品展览馆 `200/0.30s`、devstation `200/0.48s`，只有
+`aidevbp.developer.huaweicloud.com` 一片 `504`（`GET /api/v1/practices`、`/growth/gitcode/tasks`、
+`/binding/status`、`POST /auth/huawei/eui-session` 全 504，`/facets` 却能 200/17s）。**不是 cookie、
+不是登录态**（裸 curl 无 cookie 同样 504）。换个出口 IP 打同一 URL 仍是 200/504 交替 → 服务端过载。
+旧 `aidev_call()` 只试一次，撞上就整项判死。
+
+**根因二：补发请求不带 Bearer。** `practice-starts` 是靠 `Authorization: Bearer <practicehub.access_token>`
+认证的，而这个 token 由 `POST /api/v1/auth/huawei/eui-session` 现取现存 `localStorage`。
+它一旦缺失（后端 504 时根本签不出来，实测 `toklen: 0`），页面自己的上报会被静默跳过，补发也跟着 `401`。
+
+**改法**：
+
+- `aidev_call()` 加 `AIDEV_RETRY = (0, 502, 503, 504)` 与 3 次重试（退避 3/6/9 秒），`aidev_json()` 透传次数。
+- `aidev_token()` 三级取用：`localStorage` → 落盘 `data/aidev_token.json`（20 小时 TTL，0600）→
+  `eui-session` 现签（4 次重试）。拿到就回写 `localStorage`、落盘、写日志；签不出来就用盘上的旧 token。
+- `_ps_resend()` 新增 `token` 形参，真正带上 `Authorization: Bearer`；撞 401/403 且本轮还没刷过 token，
+  就 `aidev_token(force=True)` 换新立刻重发一次，不再连撞三次 401。
+- 案例详情等待改成两轮：第一轮 40 秒 → `page.reload()` → 第二轮 90 秒。两轮都不行不再直接判失败，
+  转进补跑队列。
+### 修复：容器重启后浏览器起不来（`Missing X server or $DISPLAY`）
+
+`entry.sh` 重启时 `/tmp` 里还留着上一次的 `/tmp/.X99-lock` 与 `/tmp/.X11-unix/X99`：轻则 Xvfb 直接拒绝启动，
+重则下面「等 X socket 出现」的循环被老 socket 立刻放行，Chromium 抢在 X 前面启动 → `TargetClosedError:
+BrowserType.launch_persistent_context` + 日志里 `Missing X server or $DISPLAY`，容器退出后反复重启失败。
+（watchdog 触发自愈重启的路径上正好会撞到。）改法：启动前先清 stale lock/socket，等 `.X11-unix/X99`
+变成**socket** 再继续，并校验 `pgrep -x Xvfb`；第一轮没起来就清一次重试，仍失败才带 Xvfb 日志退出。
+
+- 新增 `defer_action(tag, title, minutes, fn, tries)` / `deferred_check()`：动作类失败（区别于「等记账」）
+  到点自动重跑，未到账按 `tries` 递减再排 20 分钟，最后一次才推「今天这 N 分可能不到账」的告警。
+  日任务跑完后主循环每轮带一次 `deferred_check()`，所以中途抖过去的案例当天还能自己补回来。
+
 ## [0.3.5] — 2026-12-08
 
 ### 修复：两项「Agent 开发实践中心」周任务连续两周不记账

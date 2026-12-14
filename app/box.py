@@ -36,9 +36,14 @@ HARMONY = "https://harmonybp.developer.huaweicloud.com/"
 HARM = HARMONY.rstrip("/")          # 拼路径用这个，避免 //api/... 被 FastAPI 判 404
 PRACTICE_PAGE = HARMONY + "cloud/version-select"
 HANDS_ON = "https://hands-on-agent.developer.huaweicloud.com/#tasks"
+# 作品展览馆：发布入口在 gallery，真正的发布动作发生在 devstation 的 AI Shell 对话里
+GALLERY = "https://gallery.developer.huaweicloud.com/gallery/submit-guide"
+DEVSTATION = "https://devstation.developer.huaweicloud.com"
+AISHELL_URL = DEVSTATION + "/aidevspace?target=/aishell&utm_source=uni-operation"
+
 BASE = "https://grow-dataset.developer.huaweicloud.com/api/v1/hdgrowservice"
 
-VERSION = "0.3.5"
+VERSION = "0.3.6"
 PORT = int(os.getenv("BOX_PORT", "8799"))
 VNC_PORT = os.getenv("VNC_PORT", "8898")
 # noVNC/websockify 只在容器内监听（host 网络下绑 127.0.0.1 = 仅本机可达），对外统一走 BOX_PORT
@@ -567,6 +572,18 @@ def pump_jobs():
                 job["done"] = True
                 JOB_CV.notify_all()
             continue
+        if job.get("kind") == "page":
+            # 排查/建页用：把某个命名页开出来，之后 /eval?t=<name> 就能操作它
+            try:
+                pg = named_page(job["name"], job["url"], timeout=job.get("timeout") or 60000)
+                out = {"ok": True, "url": safe_url(pg)}
+            except Exception as e:
+                out = {"ok": False, "error": str(e)[:200]}
+            with JOB_CV:
+                job["result"] = out
+                job["done"] = True
+                JOB_CV.notify_all()
+            continue
         page = PAGES.get(job["target"]) or PAGES.get("harm")
         try:
             out = {"ok": True, "url": safe_url(page), "result": page.evaluate(job["js"])}
@@ -683,6 +700,28 @@ def goto_retry(page, url, tries=3, timeout=60000, wait_until="domcontentloaded",
             log("打开页面失败（%d/%d）：%s → %d 秒后重试" % (i, tries, err[:80], gap))
             idle(gap)
     return False, err
+
+
+def named_page(name, url, timeout=60000, tries=2):
+    """取（或新建）一个命名页；已存在就复用。
+
+    单独建页而不是复用 show/grow：devstation 这类重 SPA 会把 page.evaluate 拖住，
+    一旦它挂在 show 上，保活/汇总的 evaluate 全部跟着卡死（实测触发 watchdog 重启）。
+    """
+    if _CTX is None:
+        raise BrowserDead("浏览器上下文还没就绪")
+    page = PAGES.get(name)
+    try:
+        if page is not None and not page.is_closed():
+            return page
+    except Exception:
+        pass
+    page = _CTX.new_page()
+    PAGES[name] = page
+    ok, err = goto_retry(page, url, tries=tries, timeout=timeout)
+    if not ok:
+        log("打开 %s 失败：%s" % (url[:80], err))
+    return page
 
 
 def ensure_pages():
@@ -1884,51 +1923,120 @@ def aidev_page():
     return fresh
 
 
-def aidev_call(page, path, method="GET", body=None, token=None):
-    """站内 API。带 Bearer 时用它，不带就靠 cookie（案例列表就是公开的）。"""
-    return page.evaluate(
-        """async ([path, method, tok, body]) => {
-            try {
-                const h = {'Content-Type': 'application/json', 'Accept': 'application/json'};
-                if (tok) h['Authorization'] = 'Bearer ' + tok;
-                const r = await fetch(path, {method, credentials: 'include', headers: h,
-                    body: body ? JSON.stringify(body) : undefined});
-                return {status: r.status, text: (await r.text()).slice(0, 60000)};
-            } catch (e) { return {status: 0, text: 'FETCH_FAIL ' + e}; }
-        }""",
-        [path, method, token, body],
-    )
+AIDEV_RETRY = (0, 502, 503, 504)  # 网关超时/后端过载：站点实测 3~30 秒抖动，重试就能过
 
 
-def aidev_json(page, path, method="GET", body=None, token=None):
-    r = aidev_call(page, path, method, body, token)
+def aidev_call(page, path, method="GET", body=None, token=None, tries=3):
+    """站内 API。带 Bearer 时用它，不带就靠 cookie（案例列表就是公开的）。
+
+    ai-devbp 的后端会成片 504（同一 URL 裸 curl 也 504，与 cookie 无关；实测
+    /api/v1/practices 单次 3 秒超时、重试后 20 秒又能 200）。0.3.5 及以前一次
+    504 就整项判死，日任务当天再没有第二次机会 —— 这里改成对网关类错误重试。
+    """
+    last = {"status": 0, "text": "no attempt"}
+    for attempt in range(1, max(1, tries) + 1):
+        try:
+            last = page.evaluate(
+                """async ([path, method, tok, body]) => {
+                    try {
+                        const h = {'Content-Type': 'application/json', 'Accept': 'application/json'};
+                        if (tok) h['Authorization'] = 'Bearer ' + tok;
+                        const r = await fetch(path, {method, credentials: 'include', headers: h,
+                            body: body ? JSON.stringify(body) : undefined});
+                        return {status: r.status, text: (await r.text()).slice(0, 60000)};
+                    } catch (e) { return {status: 0, text: 'FETCH_FAIL ' + e}; }
+                }""",
+                [path, method, token, body],
+            )
+            st = (last or {}).get("status")
+        except Exception as e:
+            if "has been closed" in str(e) or "Target page" in str(e):
+                raise BrowserDead(str(e))
+            last = {"status": 0, "text": "EVAL_FAIL " + str(e)[:200]}
+            st = 0
+        if st not in AIDEV_RETRY:
+            return last
+        if attempt < tries:
+            log("实践中心接口 %s 返回 %s，%d 秒后重试（%d/%d）"
+                % (path[:60], st, 3 * attempt, attempt, tries))
+            idle(3 * attempt)
+    return last
+
+
+def aidev_json(page, path, method="GET", body=None, token=None, tries=3):
+    r = aidev_call(page, path, method, body, token, tries=tries)
     try:
         return json.loads(r["text"])
     except Exception:
         raise RuntimeError("非 JSON HTTP %s %s @ %s" % (r["status"], (r["text"] or "")[:90], path))
 
 
-def aidev_token(page):
-    """站点自己的 JWT 存在 localStorage；没有就用华为云 cookie 换一个（等同首次访问）。"""
+AIDEV_TOKEN_FILE = DATA / "aidev_token.json"
+
+
+def _aidev_token_disk():
+    """落盘的实践中心 JWT（等同 cookie 的登录态，随 cookie 一起留在 data/）。"""
     try:
-        tok = page.evaluate("() => localStorage.getItem('practicehub.access_token')")
+        d = json.loads(AIDEV_TOKEN_FILE.read_text())
+        tok = (d or {}).get("tok") or ""
+        if tok and time.time() - float(d.get("at") or 0) < 20 * 3600:
+            return tok
     except Exception:
-        tok = None
-    if tok:
-        return tok
+        pass
+    return ""
+
+
+def _aidev_token_save(tok):
+    try:
+        AIDEV_TOKEN_FILE.write_text(json.dumps({"tok": tok, "at": time.time()}))
+        try:
+            os.chmod(str(AIDEV_TOKEN_FILE), 0o600)
+        except Exception:
+            pass
+    except Exception as e:
+        log("token 落盘失败：%s" % str(e)[:80])
+
+
+def aidev_token(page, force=False):
+    """站点自己的 JWT 存在 localStorage；没有就用华为云 cookie 换一个（等同首次访问）。
+
+    0.3.6：① 换来的 token 落盘 —— 只有「进环境了但没上报」时才会补发，
+    而那时 localStorage 往往已经被 SPA 清掉（实测 401 Authentication required）；
+    ② eui-session 会被网关 504，靠 aidev_json 的 5xx 重试兜住；
+    ③ 拿到就写回 localStorage，让页面自己的 practice-starts 也带上它。
+    """
+    if not force:
+        try:
+            tok = page.evaluate("() => localStorage.getItem('practicehub.access_token')")
+        except Exception:
+            tok = None
+        if tok:
+            _aidev_token_save(tok)
+            return tok
+        tok = _aidev_token_disk()
+        if tok:
+            try:
+                page.evaluate("t => localStorage.setItem('practicehub.access_token', t)", tok)
+            except Exception:
+                pass
+            return tok
     try:
         info = grow_info()
         j = aidev_json(page, AIDEV_API + "/auth/huawei/eui-session", "POST",
                        {"huawei_cloud_id": info.get("id"),
                         "domain_id": info.get("domain_id"),
-                        "username": info.get("domain_name") or "developer"})
+                        "username": info.get("domain_name") or "developer"}, tries=4)
         tok = ((j.get("data") or {}) or {}).get("access_token")
         if tok:
             page.evaluate("t => localStorage.setItem('practicehub.access_token', t)", tok)
+            _aidev_token_save(tok)
+            log("实践中心 token 已更新（%d 字符）" % len(tok))
+        else:
+            log("取实践中心 token：接口没给 access_token（%s）" % (str(j)[:90]))
         return tok
     except Exception as e:
         log("取实践中心 token 失败：%s" % str(e)[:90])
-        return None
+        return _aidev_token_disk() or None
 
 
 def _grow_task(tag):
@@ -2182,6 +2290,54 @@ def pending_check():
             PENDING.pop(tag, None)
 
 
+DEFER = {}  # tag -> {at, title, fn, tries}：动作本身失败的补跑队列（内存态）
+
+
+def defer_action(tag, title, minutes, fn, tries=2):
+    """动作没做完（不是「等记账」）时排个补跑，由主循环在空闲时执行。
+
+    实战依据：0.3.5 的 AI 云原生案例只要详情页按钮没出来就 return，
+    当天再没有第二次机会 —— 而站点接口是「这次 504、20 秒后 200」的抖动型故障，
+    等几分钟重跑一次基本就能过。`pending_set` 只能等记账，补不了动作。
+    """
+    DEFER[tag] = {"at": time.time() + max(1, minutes) * 60, "title": title,
+                  "fn": fn, "tries": max(1, tries)}
+    log("「%s」没做完，排进补跑队列：%d 分钟后重试（剩 %d 次）" % (title, minutes, tries))
+
+
+def deferred_check():
+    for tag in list(DEFER.keys()):
+        it = DEFER.get(tag) or {}
+        if time.time() < (it.get("at") or 0):
+            continue
+        DEFER.pop(tag, None)
+        try:
+            if _grow_done(tag):
+                log("「%s」已到账，跳过补跑" % it["title"])
+                continue
+        except AuthExpired:
+            raise
+        except Exception:
+            pass
+        log("—— 补跑：%s ——" % it["title"])
+        try:
+            ok = it["fn"]()
+        except AuthExpired:
+            raise
+        except BrowserDead:
+            raise
+        except Exception as e:
+            log("补跑 %s 异常：%s" % (it["title"], str(e)[:120]))
+            ok = False
+        if ok:
+            log("✅ 补跑 %s：完成" % it["title"])
+        elif (it.get("tries") or 1) > 1:
+            defer_action(tag, it["title"], 20, it["fn"], tries=it["tries"] - 1)
+        else:
+            notify("daily", "「%s」补跑也没做成，今天这 %s 分可能不到账"
+                   % (it["title"], "30"), once_key="defer-" + tag)
+
+
 def _aidev_conf():
     """控制台可改的选型配置（落 data/aidev_conf.json），没配就用环境变量默认值。"""
     tech = [x for x in AIDEV_TECH if x in AIDEV_TECH_RULES]
@@ -2431,12 +2587,15 @@ def _ps_wait(page, pid, timeout=None):
     return False
 
 
-def _ps_resend(page, pid, dwell_ms=None, tries=3):
+def _ps_resend(page, pid, dwell_ms=None, tries=3, token=None):
     """页面自己的上报被中断时，用它生成的同一份载荷补发一次。
 
     注意：这不是伪造 —— 页面确实打开了、确实停留了、确实点了按钮；
     补发的 interaction_id / dwell_ms 都是页面自己算出来的值（从 __ps 抓到的原文），
     只是页面那次 fetch 被 10 秒超时/网络抖动打断了，重发同一条记录。
+
+    0.3.6：补发要带 `practicehub.access_token`（不带必 401 Authentication required）。
+    localStorage 被 SPA 清掉时，用落盘的 token，再不行就现换一个。
     """
     body = ""
     for r in _ps_read(page):
@@ -2452,25 +2611,38 @@ def _ps_resend(page, pid, dwell_ms=None, tries=3):
     except Exception:
         log("补发失败：抓到的载荷不是 JSON（%s）" % body[:80])
         return False
+    tok = token or ""
+    if not tok:
+        try:
+            tok = page.evaluate("() => localStorage.getItem('practicehub.access_token') || ''")
+        except Exception:
+            tok = ""
+    if not tok:
+        tok = aidev_token(page) or ""
+        log("补发前取实践中心 token：%s" % ("已取到" if tok else "没取到（大概率还会 401）"))
+    refreshed = False
     for i in range(tries):
         try:
-            res = page.evaluate("""async (arg) => {
-              const tok = window.localStorage.getItem('practicehub.access_token') || '';
+            res = page.evaluate("""async ([arg, tok]) => {
+              const h = {'Content-Type': 'application/json', Accept: 'application/json'};
+              if (tok) h['Authorization'] = 'Bearer ' + tok;
               const r = await fetch('/api/v1/analytics/practice-starts', {
-                method: 'POST', credentials: 'include',
-                headers: {'Content-Type': 'application/json', Accept: 'application/json',
-                          ...(tok ? {Authorization: 'Bearer ' + tok} : {})},
-                body: arg});
+                method: 'POST', credentials: 'include', headers: h, body: arg});
               let t = '';
               try { t = (await r.text()).slice(0, 160) } catch(e) {}
               return {s: r.status, t: t};
-            }""", body)
+            }""", [body, tok])
             st = (res or {}).get("s")
             if st == 200:
                 log("✅ 页面那次上报断了，已用同一份载荷补发成功（HTTP 200，停留 %s 秒）"
                     % round((json.loads(body).get("dwell_ms") or 0) / 1000, 1))
                 return True
             log("补发第 %d 次失败：HTTP %s %s" % (i + 1, st, (res or {}).get("t", "")[:100]))
+            if st in (401, 403) and not refreshed:
+                refreshed = True
+                tok = aidev_token(page, force=True) or ""
+                log("补发被拒（%s）：%s token 后立刻重试" % (st, "换到新" if tok else "没换到新"))
+                continue
         except Exception as e:
             log("补发第 %d 次异常：%s" % (i + 1, str(e)[:100]))
         idle(5)
@@ -2642,6 +2814,8 @@ def ai_native_case_daily(force=False, case_id=""):
         items = ((j.get("data") or {}).get("items")) or []
     except Exception as e:
         log("拉实践案例列表失败：%s" % str(e)[:90])
+        defer_action("ai_native_daily_case", "体验AI云原生实践案例", 25,
+                     ai_native_case_daily, tries=2)
         return False
     pick, rows, matched = _aidev_pick(items, case_id)
     log("选型筛选：案例池 %d，命中 %d 个（%s）"
@@ -2660,12 +2834,36 @@ def ai_native_case_daily(force=False, case_id=""):
     if not ok_open:
         log("打不开案例详情（已重试）：%s" % open_err[:100])
         pending_set("ai_native_daily_case", "体验AI云原生实践案例", minutes=90)
+        defer_action("ai_native_daily_case", "体验AI云原生实践案例", 25,
+                     ai_native_case_daily, tries=2)
         return False
+    # 先保证页面握着 practicehub token：详情页的「开始实践」点击与 practice-starts
+    # 上报都靠它，缺 token 时点击能进环境但永远不记账（实测 401）。
     try:
-        page.wait_for_selector(".start-button, .devspace-button", timeout=40000, state="visible")
+        aidev_token(page)
     except Exception as e:
-        log("打不开案例详情（按钮没出现）：%s" % str(e)[:90])
-        return False
+        log("预取实践中心 token 失败（继续）：%s" % str(e)[:80])
+    wait_s = 40
+    for attempt in (1, 2):
+        try:
+            page.wait_for_selector(".start-button, .devspace-button", timeout=wait_s * 1000,
+                                   state="visible")
+            break
+        except Exception as e:
+            log("案例详情按钮没出现（第 %d 次，等了 %d 秒）：%s"
+                % (attempt, wait_s, str(e)[:80]))
+            if attempt == 2:
+                # 站点接口成片 504 时详情页永远出不来按钮；排进补跑队列，
+                # 由主循环空闲时在 25 分钟后自动重来一次，别让当天这 30 分直接作废。
+                pending_set("ai_native_daily_case", "体验AI云原生实践案例", minutes=60)
+                defer_action("ai_native_daily_case", "体验AI云原生实践案例", 25,
+                             ai_native_case_daily, tries=2)
+                return False
+            wait_s = 90
+            try:
+                page.reload(wait_until="domcontentloaded", timeout=90000)
+            except Exception as e2:
+                log("重载案例详情失败：%s" % str(e2)[:80])
     _ps_arm(page)
     t0 = time.time()
     _case_dwell(page, 40)
@@ -2719,6 +2917,351 @@ def ai_native_case_daily(force=False, case_id=""):
     pending_set("ai_native_daily_case", "体验AI云原生实践案例", minutes=60)
     return None
 
+
+# ---------------- 开发者作品展览馆（月任务 +200） ----------------
+# 真实链路只有一条：gallery 的 submit-guide →「立即生成作品」→ devstation 的 AI Shell，
+# 在对话里装 skill 并让 AI 把作品发出去。
+# 为什么不直调 REST：/open-api-public 要 STS 临时凭证（需账号 AK/SK + SELF_VERIFY 自委托），
+# 而网页侧的 open-web-user 只有只读接口（实测 POST /works、/me/works 全是 404 接口不存在）。
+# 入口 URL 复用文件头的 GALLERY / AISHELL_URL，这里只放月任务自己的状态
+AISHELL = AISHELL_URL
+GALLERY_CONF = DATA / "gallery_conf.json"
+GALLERY_WAIT_MIN = max(5, int(os.getenv("GALLERY_WAIT_MIN", "30") or 30))
+GALLERY_SKILL = ("npx skills add https://gitcode.com/Lingxi-HandsOn/gallery.git "
+                 "--skill huawei-cloud-publish-work-to-gallery -y 2>&1;")
+GALLERY_CREATE_PROMPT = """请立刻开始，不要问我问题、不要列方案、不要权衡，直接按下面做完：
+1) 在 /root/workspace 下新建目录 {slug}/，里面写一个 index.html（CSS 与 JS 全部内联，单文件直接能打开运行）和一个 README.md（含标题、一句话简介、如何本地打开、目录说明）。
+2) 主题：{topic}
+3) 不要用 npm、不要装依赖、不要搭构建链、不要写多个源文件。
+4) 写完执行 git init && git add -A && git commit -m "init"，再用 python3 -m http.server 8000 启动，并把访问地址回给我。"""
+AISHELL_INPUT = ("textarea", "[contenteditable='true']", "div[role='textbox']",
+                 "input[type='text']")
+GALLERY_OAUTH_RE = re.compile(r"https://gitcode\.com/oauth/authorize[^\s\"'<>）)】]+")
+GALLERY_ASK_CAMP_RE = re.compile(r"(请回复序号|回复序号|选择.{0,8}活动|请选择活动|投稿活动)")
+GALLERY_DONE_RE = re.compile(r"(发布成功|发布完成|已发布至|作品已发布|已提交发布)")
+GALLERY_WORKID_RE = re.compile(r"work[_-]?id\W{0,4}([0-9a-zA-Z-]{6,})", re.I)
+
+
+def gallery_conf():
+    """月任务开关：默认手动（用户要求），控制台「运行控制」切自动后落盘。"""
+    mode = (os.getenv("GALLERY_MODE", "manual") or "manual").strip()
+    if mode not in ("auto", "manual"):
+        mode = "manual"
+    try:
+        d = json.loads(GALLERY_CONF.read_text())
+        if d.get("mode") in ("auto", "manual"):
+            mode = d["mode"]
+    except Exception:
+        pass
+    return {"mode": mode, "wait_min": GALLERY_WAIT_MIN}
+
+
+def gallery_conf_save(mode):
+    mode = "auto" if mode == "auto" else "manual"
+    try:
+        GALLERY_CONF.write_text(json.dumps({"mode": mode}, ensure_ascii=False))
+        try:
+            os.chmod(str(GALLERY_CONF), 0o600)
+        except Exception:
+            pass
+    except Exception as e:
+        log("月任务开关落盘失败：%s" % str(e)[:80])
+    return mode
+
+
+def _gallery_get(page, path, tries=3):
+    """gallery 的站内接口（cookie 认证）。5xx 重试，和其它站一样是抖动型故障。"""
+    last = {"status": 0, "text": ""}
+    for i in range(max(1, tries)):
+        last = inpage(page, path)
+        if (last or {}).get("status") not in (0, 502, 503, 504):
+            return last
+        if i + 1 < tries:
+            idle(3 * (i + 1))
+    return last
+
+
+def gallery_me(page):
+    """(ok, accountId)：gallery 自己那套 SSO 网页会话有没有立起来。"""
+    r = _gallery_get(page, "/open-web-user/v1/gallery/auth/me")
+    try:
+        j = json.loads((r or {}).get("text") or "{}")
+    except Exception:
+        return False, ""
+    d = j.get("data") or {}
+    return bool(j.get("success")), (d.get("accountId") or "")
+
+
+def gallery_my_works(page, size=20):
+    r = _gallery_get(page, "/open-web-user/v1/gallery/me/works?pageNo=1&pageSize=%d" % size)
+    try:
+        d = (json.loads((r or {}).get("text") or "{}").get("data") or {})
+    except Exception:
+        return []
+    return d.get("items") or []
+
+
+def _gallery_topic(existing):
+    """出题：优先让控制台配的 AI 想一个，失败回落模板；避开已有作品名以免重复检测。"""
+    have = "、".join([str(x)[:20] for x in existing[:12]]) or "无"
+    topic = ""
+    if ai_ready():
+        try:
+            topic = ai_chat([
+                {"role": "system", "content": "你是给开发者作品展览馆出题的助手。只回一句话："
+                                              "一个适合用单文件 HTML+CSS+JS 做出来的小作品主题"
+                                              "（15~40 字，含看点），不要解释、不要加引号。"},
+                {"role": "user", "content": "已有作品：%s。请给一个不重复、两分钟内能做完的前端小作品主题。"
+                                            % have},
+            ], max_tokens=120, timeout=45)
+        except Exception as e:
+            log("AI 出题失败（回落模板）：%s" % str(e)[:80])
+    topic = re.sub(r"^[\s\"'「『（(]+|[\s\"'」』）)]+$", "", (topic or "").strip())
+    if len(topic) < 6 or len(topic) > 120:
+        topic = "用 Canvas 画一组会呼吸的粒子星座，鼠标划过时按速度连线（%s）" % time.strftime("%m-%d")
+    slug = "work-%s" % time.strftime("%m%d-%H%M")
+    return topic, slug
+
+
+def aishell_input(page):
+    """AI Shell 的输入框：可见、可编辑、面积最大的那个（页面上的搜索框都很小）。"""
+    best, area = None, 0
+    for sel in AISHELL_INPUT:
+        try:
+            loc = page.locator(sel)
+            n = min(loc.count(), 12)
+        except Exception:
+            continue
+        for i in range(n):
+            el = loc.nth(i)
+            try:
+                if not el.is_visible():
+                    continue
+                box = el.bounding_box() or {}
+                a = (box.get("width") or 0) * (box.get("height") or 0)
+            except Exception:
+                continue
+            if a > area:
+                best, area = el, a
+    return best if area >= 1500 else None
+
+
+def aishell_text(page, limit=20000):
+    try:
+        return page.inner_text("body")[:limit]
+    except Exception:
+        return ""
+
+
+def aishell_say(page, text):
+    """往 AI Shell 发一条消息。Enter 只换行时再点发送按钮（双发会污染上下文）。"""
+    loc = aishell_input(page)
+    if loc is None:
+        log("AI Shell 输入框还没出现，等下一轮")
+        return False
+    try:
+        loc.click(timeout=8000)
+    except Exception:
+        pass
+    try:
+        loc.fill(text)
+    except Exception:
+        try:
+            page.keyboard.type(text, delay=5)
+        except Exception as e:
+            log("AI Shell 输入失败：%s" % str(e)[:90])
+            return False
+    try:
+        page.keyboard.press("Enter")
+    except Exception:
+        pass
+    idle(2)
+    try:
+        left = (loc.input_value() or "").strip()
+    except Exception:
+        left = ""
+    if left:
+        done = False
+        for t in ("发送", "Send", "提交"):
+            try:
+                b = page.get_by_role("button", name=t)
+                if b.count() and b.first.is_visible():
+                    b.first.click(timeout=5000)
+                    done = True
+                    break
+            except Exception:
+                continue
+        if not done:
+            log("Enter 没发出去、也没找到发送按钮（输入框仍非空）")
+            return False
+    log("已发给 AI Shell（%d 字）：%s" % (len(text), text[:36].replace("\n", " ")))
+    return True
+
+
+def _wait_for(fn, seconds, what):
+    end = time.time() + max(1, seconds)
+    while time.time() < end:
+        try:
+            if fn():
+                return True
+        except Exception:
+            pass
+        idle(5)
+    log("等 %s 超时（%d 秒）" % (what, seconds))
+    return False
+
+
+def _gallery_oauth(url):
+    """GitCode 授权页：已登录则点 Authorize/同意授权，回跳即算完成。"""
+    if _CTX is None:
+        log("开授权页失败：浏览器还没起来")
+        return False
+    try:
+        oauth = _CTX.new_page()
+    except Exception as e:
+        log("开授权页失败：%s" % str(e)[:80])
+        return False
+    try:
+        oauth.goto(url, wait_until="domcontentloaded", timeout=60000)
+        oauth.bring_to_front()
+        for _ in range(15):
+            u = oauth.url or ""
+            if "callback" in u or "code=" in u:
+                log("GitCode 授权已回跳：%s" % u[:80])
+                return True
+            for sel in ("button:has-text('Authorize')", "text=Authorize",
+                        "button:has-text('同意授权')", "text=同意授权",
+                        "button:has-text('授权')"):
+                try:
+                    el = oauth.locator(sel).first
+                    if el.count() and el.is_visible():
+                        el.click(timeout=5000)
+                        log("已点 GitCode 授权（%s）" % sel)
+                        break
+                except Exception:
+                    continue
+            idle(2)
+        log("GitCode 授权页停在这：%s" % (oauth.url or "")[:100])
+        return False
+    except Exception as e:
+        log("GitCode 授权页异常：%s" % str(e)[:90])
+        return False
+    finally:
+        try:
+            oauth.close()
+        except Exception:
+            pass
+
+
+def gallery_publish_monthly(force=False):
+    """月任务：在作品展览馆发一个作品（+200/月）。
+
+    默认手动 —— `gallery_conf()["mode"] != "auto"` 时直接跳过；控制台
+    「系统管理 → 运行控制」切到自动后随日任务一起跑，也可以点「立即尝试」强制跑一次。
+    """
+    conf = gallery_conf()
+    if conf["mode"] != "auto" and not force:
+        log("月任务（作品展览馆）：手动模式，跳过（控制台 → 系统管理 → 运行控制 可切自动）")
+        return None
+    if not force:
+        try:
+            hit = _grow_task("publish_work_gallery")
+            if hit and hit.get("is_finish"):
+                log("月任务（作品展览馆）：本期已完成（%s 截止），跳过" % (hit.get("end_time") or ""))
+                return True
+        except AuthExpired:
+            raise
+        except Exception as e:
+            log("查月任务状态失败：%s" % str(e)[:80])
+    page = named_page("gallery", GALLERY, timeout=60000)
+    page.bring_to_front()
+    ok, acct = gallery_me(page)
+    if not ok:
+        log("作品展览馆网页会话没起来（auth/me 非成功）：需要在远程桌面打开 gallery 站登录一次")
+        notify("gallery", "月任务：作品展览馆会话失效，请在远程桌面打开 gallery.developer.huaweicloud.com 登录一次",
+               once_key="gallery-login")
+        return False
+    works = gallery_my_works(page)
+    topic, slug = _gallery_topic([w.get("name") for w in works])
+    log("月任务：账号尾号 %s，已有作品 %d 个；本题「%s」，目录 %s"
+        % (acct[-8:], len(works), topic[:30], slug))
+    shell = named_page("aishell", AISHELL, timeout=120000)
+    shell.bring_to_front()
+    if not _wait_for(lambda: aishell_input(shell) is not None, 180, "AI Shell 输入框"):
+        log("AI Shell 没起来（%s），月任务先记手动" % safe_url(shell)[:80])
+        notify("gallery", "月任务：AI Shell 打不开，请到远程桌面手动发布", once_key="gallery-shell")
+        defer_action("publish_work_gallery", "在开发者作品展览馆中发布作品", 30,
+                     gallery_publish_monthly, tries=1)
+        return False
+    sent = set()
+    work_id = ""
+    txt = ""
+    deadline = time.time() + GALLERY_WAIT_MIN * 60
+    t_start = time.time()
+    while time.time() < deadline:
+        txt = aishell_text(shell)
+        flat = txt.replace("\n", " ")
+        if "create" not in sent:
+            sent.add("create")
+            log("阶段 → 让 AI 生成作品（目录 %s）" % slug)
+            aishell_say(shell, GALLERY_CREATE_PROMPT.format(slug=slug, topic=topic))
+            idle(10)
+            continue
+        # 只认 AI 回话里才会出现的产出信号：我们自己的指令里没有这些字，避免指令一回显就误判完成
+        if "publish" not in sent and re.search(
+                r"(localhost:8000|127\.0\.0\.1:8000|已启动|项目已创建|已提交|服务已运行)", flat):
+            sent.add("publish")
+            log("阶段 → AI 说作品写好了，发装 skill + 发布指令")
+            aishell_say(shell, GALLERY_SKILL + "\n请将当前项目发布至开发者作品展览馆。")
+            idle(10)
+            continue
+        m = GALLERY_OAUTH_RE.search(txt)
+        if m and "oauth" not in sent:
+            sent.add("oauth")
+            log("阶段 → AI 给了 GitCode 授权链接，自动走完授权")
+            if not _gallery_oauth(m.group(0)):
+                log("GitCode 授权没走完（可能要手动在远程桌面点一下）")
+            aishell_say(shell, "登录完成，GitCode 授权已完成，请继续发布流程")
+            idle(10)
+            continue
+        if GALLERY_ASK_CAMP_RE.search(flat) and "camp" not in sent:
+            sent.add("camp")
+            log("阶段 → AI 列出可投稿活动，回第 1 个")
+            aishell_say(shell, "1")
+            idle(10)
+            continue
+        m = GALLERY_WORKID_RE.search(txt)
+        if m:
+            work_id = m.group(1)
+        if GALLERY_DONE_RE.search(flat):
+            log("✅ 月任务已发布%s" % ("（workId=%s）" % work_id if work_id else ""))
+            break
+        if "create" in sent and "publish" not in sent and time.time() - t_start > 600:
+            sent.add("publish")
+            log("阶段 → AI 10 分钟没交作品，直接发装 skill + 发布指令兜底")
+            aishell_say(shell, GALLERY_SKILL + "\n请将当前项目发布至开发者作品展览馆。")
+        idle(15)
+    flat = txt.replace("\n", " ")
+    if not GALLERY_DONE_RE.search(flat):
+        log("月任务：%d 分钟没走完发布（末段正文：%s）" % (GALLERY_WAIT_MIN, flat[-200:]))
+        notify("gallery", "月任务：AI Shell 没走完发布，去远程桌面手动收一下", once_key="gallery-fail")
+        defer_action("publish_work_gallery", "在开发者作品展览馆中发布作品", 60,
+                     gallery_publish_monthly, tries=1)
+        return False
+    pending_set("publish_work_gallery", "在开发者作品展览馆中发布作品", minutes=120)
+    for _ in range(6):
+        idle(20)
+        try:
+            hit = _grow_task("publish_work_gallery")
+            if hit and hit.get("is_finish"):
+                log("✅ 月任务 200 分已到账")
+                return True
+        except AuthExpired:
+            raise
+        except Exception:
+            pass
+    log("月任务：作品已发（%s），积分还在核对（每月一次，平台侧异步）" % (work_id or "workId 未解析"))
+    return True
 
 HOA_ORG = os.getenv("HOA_ORG", "agent-best-practices")
 AGENT_STATE = DATA / "agent_weekly.json"
@@ -3181,6 +3724,15 @@ def run_daily(today, force=False):
     else:
         log("跳过 AI 云原生实践中心任务（DO_AIDEV=0）")
     try:
+        gallery_publish_monthly()
+    except AuthExpired:
+        STATE["state"] = "need_login"
+        log("月任务环节登录态失效")
+    except BrowserDead:
+        raise
+    except Exception as e:
+        log("月任务环节异常：%s" % str(e)[:120])
+    try:
         tasks = harmony_tasks()
         cp = next((t for t in tasks if t.get("task_key") == "cloud-practice"), None)
         if is_done(cp):
@@ -3301,8 +3853,8 @@ TASK_META = {
                                   "鸿蒙云端实践：体验版容器 → WebUI 建项目（3~25 分钟）", 100, "WEEKLY"),
     "grape_open_source": ("Star 开源项目 Grape 代码仓", "manual",
                           "没有接口路径：打开成长中心任务页，自己点【去完成】", 50, "LIMIT"),
-    "publish_work_gallery": ("在开发者作品展览馆中发布作品", "manual",
-                             "没有接口路径：打开成长中心任务页，自己点【去完成】", 200, "MONTHLY"),
+    "publish_work_gallery": ("在开发者作品展览馆中发布作品", "auto",
+                             "AI Shell 对话式发布（默认手动；控制台→运行控制 切自动后随日任务跑）", 200, "MONTHLY"),
     "case-view-daily": ("每日浏览一个鸿蒙案例（鸿蒙站）", "auto",
                         "与成长中心那条同一个动作，跑一次两边都记账", 10, "DAILY"),
     "gitcode-star": ("Star 鸿蒙开发实践中心案例仓（鸿蒙站）", "auto",
@@ -3375,6 +3927,8 @@ def run_one_task(tag):
             ok = bool(agent_issue_weekly())
         elif tag in ("hm_weekly_case_experience", "cloud-practice"):
             ok = bool(run_practice())
+        elif tag == "publish_work_gallery":
+            ok = bool(gallery_publish_monthly(force=True))
     except AuthExpired:
         STATE["state"] = "need_login"
         raise
@@ -3527,6 +4081,19 @@ class Handler(BaseHTTPRequestHandler):
                 "cache_size": len(_aidev_deep_cache()),
             }, ensure_ascii=False))
             return
+        if self.path.startswith("/api/gallery"):
+            conf = gallery_conf()
+            done = False
+            try:
+                hit = _grow_task("publish_work_gallery")
+                done = bool(hit and hit.get("is_finish"))
+            except Exception:
+                pass
+            self._send(json.dumps({"mode": conf["mode"], "wait_min": conf["wait_min"],
+                                   "done": done, "deferred": bool(DEFER.get("publish_work_gallery")),
+                                   "pending": bool(PENDING.get("publish_work_gallery"))},
+                                  ensure_ascii=False))
+            return
         if self.path.startswith("/api/alert"):
             self._send(json.dumps(alert_view(), ensure_ascii=False))
             return
@@ -3615,6 +4182,19 @@ class Handler(BaseHTTPRequestHandler):
             conf = _aidev_conf_save(data)
             self._send(json.dumps({"ok": True, "tech": conf["tech"], "mode": conf["mode"],
                                    "wait_min": conf["wait_min"]}, ensure_ascii=False))
+            return
+        if self.path.startswith("/api/gallery"):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b"{}"
+            try:
+                data = json.loads(raw or b"{}")
+                if not isinstance(data, dict):
+                    data = {}
+            except Exception:
+                data = {}
+            mode = gallery_conf_save(data.get("mode"))
+            log("月任务开关改为：%s" % ("自动" if mode == "auto" else "手动"))
+            self._send(json.dumps({"ok": True, "mode": mode}, ensure_ascii=False))
             return
         if self.path.startswith("/api/alert"):
             n = int(self.headers.get("Content-Length") or 0)
@@ -3741,6 +4321,27 @@ class Handler(BaseHTTPRequestHandler):
                 JOBS.append({"kind": "practice", "result": None, "done": False})
                 JOB_CV.notify_all()
             self._send('{"queued":true,"note":"云端实践：体验版 → WebUI 建项目（会真跑，约 3-10 分钟）"}')
+            return
+        if self.path.startswith("/page"):
+            # 排查用（仅 BOX_DEBUG=1）：开一个命名页，之后 /eval?t=<name> 直接操作它
+            if os.getenv("BOX_DEBUG", "0") != "1":
+                self._send('{"error":"BOX_DEBUG=0"}', code=403)
+                return
+            q = parse_qs(urlparse(self.path).query)
+            name = (q.get("name") or [""])[0].strip()
+            url = unquote((q.get("url") or [""])[0]).strip()
+            if not re.match(r"^[a-z0-9_-]{2,20}$", name or ""):
+                self._send('{"error":"name 不合法"}', code=400)
+                return
+            if not url.startswith((DEVSTATION, GALLERY)):
+                self._send('{"error":"只允许 devstation / gallery 域名"}', code=400)
+                return
+            with JOB_CV:
+                JOBS.append({"kind": "page", "name": name, "url": url,
+                             "result": None, "done": False})
+                JOB_CV.notify_all()
+            self._send(json.dumps({"queued": True, "name": name, "url": url},
+                                  ensure_ascii=False))
             return
         if self.path.startswith("/bind"):
             # 排查用：直接看 / 修 hands-on-agent 的 GitCode 绑定（周任务记账的前置条件）
@@ -3953,6 +4554,17 @@ def main():
                         log("日任务异常：%s" % str(e)[:160])
                     finally:
                         BUSY = False
+                if DEFER and not BUSY:
+                    try:
+                        deferred_check()
+                    except AuthExpired:
+                        STATE["state"] = "need_login"
+                        log("补跑时发现掉登录 → 尝试自动重登")
+                        wait_login()
+                    except BrowserDead:
+                        raise
+                    except Exception as e:
+                        log("补跑队列异常：%s" % str(e)[:120])
                 if time.time() - last_keep >= KEEPALIVE_MIN * 60:
                     try:
                         keepalive()

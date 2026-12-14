@@ -144,6 +144,16 @@ label.chk{display:flex;align-items:center;gap:6px;color:var(--fg);font-size:13px
         <span class="muted">按顺序跑当天全部任务，长流程期间其它按钮会被禁用</span>
       </div>
       <div class="sysrow">
+        <span class="lbl">月任务</span>
+        <select class="inp sel2" id="gl_mode">
+          <option value="manual">手动（默认，不自动发作品）</option>
+          <option value="auto">自动（随日任务一起发作品）</option>
+        </select>
+        <button class="ghost" id="gl_run">立即跑一次</button>
+        <span class="muted" id="gl_state">读取中…</span>
+      </div>
+      <div class="muted">月任务 = 在「开发者作品展览馆」发一个作品（+200 分/月）。改成自动后随日任务跑；「立即跑一次」不受开关限制。</div>
+      <div class="sysrow">
         <span class="lbl">控制台</span>
         <span class="val">每 15 秒自动刷新</span>
       </div>
@@ -211,7 +221,7 @@ function route(){
   Array.prototype.forEach.call(document.querySelectorAll('#nav a'),function(a){a.className=a.getAttribute('data-p')===p?'on':''});
   if(p==='failover'&&!ACTIONS){loadActions()}
   if(p==='logs'){var l=$('#log');l.scrollTop=l.scrollHeight}
-  if(p==='sys'&&!$('#ai_state')._loaded){loadAI();loadAlert()}
+  if(p==='sys'){if(!$('#ai_state')._loaded){loadAI();loadAlert()}if(!$('#gl_state')._loaded)loadGallery()}
 }
 window.addEventListener('hashchange',route);
 
@@ -345,6 +355,30 @@ $('#al_test').onclick=function(){
     if(d.ok){ $('#al_state').textContent='已发送（'+d.label+'），去手机看一眼';toast('测试消息已发出') }
     else { $('#al_state').textContent='发送失败：'+(d.error||d.label||'未知错误') }
   }).catch(function(){ $('#al_state').textContent='测试请求失败' });
+};
+
+function renderGallery(d){
+  $('#gl_mode').value=d.mode==='auto'?'auto':'manual';
+  var s=d.mode==='auto'?'自动':'手动';
+  if(d.done)s+=' · 本期已完成';
+  if(d.pending)s+=' · 等记账';
+  if(d.deferred)s+=' · 已排补跑';
+  $('#gl_state').textContent=s;$('#gl_state')._loaded=1;
+}
+function loadGallery(){
+  fetch('/api/gallery',{cache:'no-store'}).then(function(r){return r.json()}).then(renderGallery)
+    .catch(function(){ $('#gl_state').textContent='读取失败' });
+}
+$('#gl_mode').onchange=function(){
+  fetch('/api/gallery',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({mode:$('#gl_mode').value})})
+  .then(function(r){return r.json()}).then(function(j){
+    toast(j.mode==='auto'?'月任务已切到自动':'月任务已切到手动（默认）');loadGallery()})
+  .catch(function(){ $('#gl_state').textContent='保存失败' });
+};
+$('#gl_run').onclick=function(){
+  $('#gl_state').textContent='已排入队列，正在跑…';post('/task?tag=publish_work_gallery');
+  setTimeout(loadGallery,3000);
 };
 
 function loadAI(){

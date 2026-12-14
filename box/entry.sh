@@ -6,12 +6,29 @@ SCREEN="${SCREEN:-1600x1000x24}"
 RFB="${VNC_RFB_PORT:-5911}"
 
 mkdir -p /root/.vnc /app/data
+# 重启容器时 /tmp 还留着上一次的 X socket 与 lock：不清掉要么 Xvfb 起不来，
+# 要么下面那个等待循环被老 socket 立刻放行 → chrome 抢在 X 前面启动，报 Missing X server。
+# 重启场景里旧进程一定已经退出，先清干净再起。
+rm -f /tmp/.X99-lock /tmp/.X11-unix/X99 2>/dev/null || true
 echo "[entry] Xvfb $SCREEN"
 Xvfb :99 -screen 0 "$SCREEN" -nolisten tcp >/tmp/xvfb.log 2>&1 &
-for i in $(seq 1 30); do
-  [ -e /tmp/.X11-unix/X99 ] && break
+for i in $(seq 1 40); do
+  [ -S /tmp/.X11-unix/X99 ] && break
   sleep 0.3
 done
+if ! pgrep -x Xvfb >/dev/null; then
+  echo "[entry] Xvfb 第一轮没起来（$(tail -2 /tmp/xvfb.log 2>/dev/null)），清 lock 后重试"
+  rm -f /tmp/.X99-lock /tmp/.X11-unix/X99 2>/dev/null || true
+  Xvfb :99 -screen 0 "$SCREEN" -nolisten tcp >>/tmp/xvfb.log 2>&1 &
+  for i in $(seq 1 40); do
+    [ -S /tmp/.X11-unix/X99 ] && break
+    sleep 0.3
+  done
+fi
+if ! pgrep -x Xvfb >/dev/null; then
+  echo "[entry] 致命：Xvfb 起不来：$(tail -3 /tmp/xvfb.log 2>/dev/null)" >&2
+  exit 1
+fi
 
 echo "[entry] x11vnc 127.0.0.1:$RFB（外部只能走 noVNC）"
 x11vnc -storepasswd "${VNC_PASS:-growhelper}" /root/.vnc/passwd >/dev/null 2>&1
