@@ -1,6 +1,6 @@
 services:
   growhelper:
-    image: q807738511/growhelper:0.3.6
+    image: q807738511/growhelper:0.3.7
     container_name: growhelper
     restart: unless-stopped
     network_mode: host      # 出口 IP 稳定 + 可直连同机 OneBot

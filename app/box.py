@@ -43,7 +43,7 @@ AISHELL_URL = DEVSTATION + "/aidevspace?target=/aishell&utm_source=uni-operation
 
 BASE = "https://grow-dataset.developer.huaweicloud.com/api/v1/hdgrowservice"
 
-VERSION = "0.3.6"
+VERSION = "0.3.7"
 PORT = int(os.getenv("BOX_PORT", "8799"))
 VNC_PORT = os.getenv("VNC_PORT", "8898")
 # noVNC/websockify 只在容器内监听（host 网络下绑 127.0.0.1 = 仅本机可达），对外统一走 BOX_PORT
@@ -394,7 +394,8 @@ def pump_jobs():
             continue
         if job.get("kind") == "frames":
             try:
-                out = dump_frames(job.get("target") or "show", job.get("click") or "")
+                out = dump_frames(job.get("target") or "show", job.get("click") or "",
+                                  job.get("limit") or 400)
             except Exception as e:
                 out = {"ok": False, "error": str(e)[:200]}
             with JOB_CV:
@@ -565,6 +566,21 @@ def pump_jobs():
         if job.get("kind") == "open":
             try:
                 out = {"ok": True, "url": open_task_page(job.get("tag") or "")}
+            except Exception as e:
+                out = {"ok": False, "error": str(e)[:200]}
+            with JOB_CV:
+                job["result"] = out
+                job["done"] = True
+                JOB_CV.notify_all()
+            continue
+        if job.get("kind") == "say":
+            # 排查用：往 AI Shell 的输入框发一句话（跨 frame，走 Playwright）
+            try:
+                pg = PAGES.get(job.get("target") or "aishell")
+                if pg is None or pg.is_closed():
+                    raise RuntimeError("没有 %s 页，先用 /page 开一张" % job.get("target"))
+                ok = aishell_say(pg, job["text"])
+                out = {"ok": bool(ok), "url": safe_url(pg), "text": job["text"][:80]}
             except Exception as e:
                 out = {"ok": False, "error": str(e)[:200]}
             with JOB_CV:
@@ -1093,7 +1109,7 @@ def auto_relogin(force=False):
     return ok
 
 
-def dump_frames(target="show", click=""):
+def dump_frames(target="show", click="", limit=400):
     """把某个标签页的 iframe 树和文本 dump 出来 —— 鸿蒙实践中心的 WebUI 在跨域 iframe 里，
     页面内 JS 拿不到，只能走 Playwright 的 frame API。"""
     page = PAGES.get(target)
@@ -1122,7 +1138,7 @@ def dump_frames(target="show", click=""):
     for f in page.frames:
         item = {"url": (f.url or "")[:120], "name": f.name or ""}
         try:
-            item["text"] = ((f.inner_text("body", timeout=4000) or "").replace("\n", " "))[:400]
+            item["text"] = ((f.inner_text("body", timeout=4000) or "").replace("\n", " "))[:limit]
         except Exception as e:
             item["text"] = "ERR %s" % str(e)[:60]
         try:
@@ -2926,7 +2942,7 @@ def ai_native_case_daily(force=False, case_id=""):
 # 入口 URL 复用文件头的 GALLERY / AISHELL_URL，这里只放月任务自己的状态
 AISHELL = AISHELL_URL
 GALLERY_CONF = DATA / "gallery_conf.json"
-GALLERY_WAIT_MIN = max(5, int(os.getenv("GALLERY_WAIT_MIN", "30") or 30))
+GALLERY_WAIT_MIN = max(5, int(os.getenv("GALLERY_WAIT_MIN", "60") or 60))
 GALLERY_SKILL = ("npx skills add https://gitcode.com/Lingxi-HandsOn/gallery.git "
                  "--skill huawei-cloud-publish-work-to-gallery -y 2>&1;")
 GALLERY_CREATE_PROMPT = """请立刻开始，不要问我问题、不要列方案、不要权衡，直接按下面做完：
@@ -2936,7 +2952,10 @@ GALLERY_CREATE_PROMPT = """请立刻开始，不要问我问题、不要列方�
 4) 写完执行 git init && git add -A && git commit -m "init"，再用 python3 -m http.server 8000 启动，并把访问地址回给我。"""
 AISHELL_INPUT = ("textarea", "[contenteditable='true']", "div[role='textbox']",
                  "input[type='text']")
-GALLERY_OAUTH_RE = re.compile(r"https://gitcode\.com/oauth/authorize[^\s\"'<>）)】]+")
+GALLERY_OAUTH_RE = re.compile(
+    r"(https://gitcode\.com/oauth/authorize[^\s\"'<>）)】]+"
+    r"|https://acs\.atomgit\.com/s/[A-Za-z0-9]{4,}"
+    r"|https://(?:www\.)?gitcode\.com/(?:oauth|authorize|login)[^\s\"'<>）)】]*)")
 GALLERY_ASK_CAMP_RE = re.compile(r"(请回复序号|回复序号|选择.{0,8}活动|请选择活动|投稿活动)")
 GALLERY_DONE_RE = re.compile(r"(发布成功|发布完成|已发布至|作品已发布|已提交发布)")
 GALLERY_WORKID_RE = re.compile(r"work[_-]?id\W{0,4}([0-9a-zA-Z-]{6,})", re.I)
@@ -3023,34 +3042,162 @@ def _gallery_topic(existing):
     return topic, slug
 
 
-def aishell_input(page):
-    """AI Shell 的输入框：可见、可编辑、面积最大的那个（页面上的搜索框都很小）。"""
-    best, area = None, 0
-    for sel in AISHELL_INPUT:
+AISHELL_FRAME_HINT = "workspace.developer.huaweicloud.com"
+AISHELL_GATE_RE = re.compile(r"(立即开通|重新进入|进入空间|启动容器|开通体验版|重新启动)")
+
+
+def _aishell_frames(page):
+    """AI Shell 的真输入框在 workspace 子域的**跨源 iframe** 里（2026-12 实测：
+    主文档 frames=2 但 textarea=0，只在主文档里找必然 180 秒超时）。"""
+    out = []
+    try:
+        frames = list(page.frames)
+    except Exception:
+        return [page.main_frame]
+    for f in frames:
         try:
-            loc = page.locator(sel)
-            n = min(loc.count(), 12)
+            u = f.url or ""
         except Exception:
             continue
-        for i in range(n):
-            el = loc.nth(i)
+        if f is page.main_frame or AISHELL_FRAME_HINT in u or "/aishell" in u:
+            out.append(f)
+    if len(out) <= 1 and len(frames) > 1:
+        out = frames
+    return out or [page.main_frame]
+
+
+def aishell_input(page):
+    """AI Shell 的输入框：可见、可编辑、面积最大的那个（页面上的搜索框都很小）。
+
+    跨 frame 找 —— 主文档里没有，真框在 workspace 子域的 iframe 里。
+    """
+    best, area = None, 0
+    for fr in _aishell_frames(page):
+        for sel in AISHELL_INPUT:
             try:
-                if not el.is_visible():
-                    continue
-                box = el.bounding_box() or {}
-                a = (box.get("width") or 0) * (box.get("height") or 0)
+                loc = fr.locator(sel)
+                n = min(loc.count(), 12)
             except Exception:
                 continue
-            if a > area:
-                best, area = el, a
+            for i in range(n):
+                el = loc.nth(i)
+                try:
+                    if not el.is_visible():
+                        continue
+                    box = el.bounding_box() or {}
+                    a = (box.get("width") or 0) * (box.get("height") or 0)
+                except Exception:
+                    continue
+                if a > area:
+                    best, area = el, a
     return best if area >= 1500 else None
 
 
 def aishell_text(page, limit=20000):
+    parts = []
+    for fr in _aishell_frames(page):
+        try:
+            parts.append(fr.inner_text("body"))
+        except Exception:
+            continue
+        if sum(len(x) for x in parts) > limit:
+            break
+    return "\n".join(parts)[:limit]
+
+
+def aishell_gate(page):
+    """体验版容器被释放后页面只剩「立即开通 / 重新进入」，点一下把空间拉起来。
+
+    返回 True 表示点到了（调用方应继续等输入框），False 表示页面没有这个门槛。
+    """
+    for rex in (AISHELL_GATE_RE,):
+        try:
+            loc = page.get_by_text(rex).first
+            if loc.count() and loc.is_visible():
+                txt = ""
+                try:
+                    txt = page.inner_text("body")[:120]
+                except Exception:
+                    pass
+                log("AI Shell 卡在开通/重进页（%s）→ 点一下拉起体验版空间" % txt.replace("\n", " ")[:60])
+                loc.click(timeout=8000)
+                return True
+        except Exception:
+            continue
+    for pat in (r"button:has-text('立即开通')", r"button:has-text('重新进入')",
+                r"text=立即开通", r"text=重新进入"):
+        try:
+            loc = page.locator(pat).first
+            if loc.count() and loc.is_visible():
+                log("AI Shell 卡在开通/重进页 → 点「%s」" % pat.split("'")[1])
+                loc.click(timeout=8000)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+AISHELL_SESSION_SEL = 'div[class*="cursor-pointer"][class*="rounded-lg"]'
+GALLERY_RUN = DATA / "gallery_run.json"
+
+
+def _gallery_run_load():
     try:
-        return page.inner_text("body")[:limit]
+        d = json.loads(GALLERY_RUN.read_text())
+        return d if isinstance(d, dict) else {}
     except Exception:
-        return ""
+        return {}
+
+
+def _gallery_run_save(d):
+    """记录这轮月任务跑到哪：容器重启/补跑时靠它接上同一轮会话，而不是重开一个。"""
+    if not isinstance(d, dict):
+        return
+    try:
+        GALLERY_RUN.write_text(json.dumps(d, ensure_ascii=False))
+        try:
+            os.chmod(GALLERY_RUN, 0o600)
+        except Exception:
+            pass
+    except Exception as e:
+        log("月任务进度落盘失败：%s" % str(e)[:80])
+
+
+def aishell_resume(page, want=""):
+    """回到上一轮没跑完的会话（会话在服务端，容器重启后还在），不新开一个。
+
+    AI 写作品 + 装 skill + 传 STS 要 20-40 分钟，重启一次就从头再来太亏。
+    """
+    for attempt in range(3):
+        for fr in _aishell_frames(page):
+            try:
+                loc = fr.locator(AISHELL_SESSION_SEL)
+                n = min(loc.count(), 8)
+            except Exception:
+                continue
+            if n:
+                seen = []
+                for i in range(n):
+                    try:
+                        el = fr.locator(AISHELL_SESSION_SEL).nth(i)
+                        txt = (el.inner_text() or "").replace("\n", " ").strip()
+                        seen.append(txt[:24])
+                        if not el.is_visible():
+                            continue
+                        if want and want[:6] not in txt:
+                            continue
+                        el.click(timeout=8000)
+                        idle(6)
+                        log("已切回会话：%s" % txt[:40])
+                        return True
+                    except Exception as e:
+                        log("切会话第 %d 项失败：%s" % (i, str(e)[:60]))
+                        continue
+                if attempt == 0:
+                    log("会话列表（%d 项）：%s" % (n, " / ".join(x or "(空)" for x in seen[:5])))
+                break   # 有会话项就在这个 frame 里点，别再翻其它 frame
+        idle(8)
+    return False
 
 
 def aishell_say(page, text):
@@ -3124,14 +3271,34 @@ def _gallery_oauth(url):
     try:
         oauth.goto(url, wait_until="domcontentloaded", timeout=60000)
         oauth.bring_to_front()
-        for _ in range(15):
+        for _ in range(30):
             u = oauth.url or ""
-            if "callback" in u or "code=" in u:
+            try:
+                body = (oauth.inner_text("body") or "")[:1500]
+            except Exception:
+                body = ""
+            # 只认真正的回跳参数 —— authorize 页本身带 `code_challenge=`（PKCE），
+            # 早年用 `"code=" in u` 会被它误判成「授权成功」，于是对着还没授权成功的会话
+            # 回了一句「已完成」，AI 跟着去建仓，一路 401。
+            if re.search(r"[?&]code=[A-Za-z0-9]", u) and ("callback" in u or "oauth" in u):
                 log("GitCode 授权已回跳：%s" % u[:80])
                 return True
+            if re.search(r"(授权成功|已授权|登录成功|Authorization successful|success)", body):
+                log("GitCode 授权页回执已成功（%s）" % u[:70])
+                return True
+            # 短链（acs.atomgit.com/s/…）先落到登录页：容器里有 GitCode 登录态就直接过了，
+            # 要密码就是没法自动化，如实报出来让人在远程桌面点。
+            try:
+                pwd = oauth.locator("input[type=password]").first
+                if pwd.count() and pwd.is_visible():
+                    log("GitCode 授权要输密码（登录态失效）：需要在远程桌面登录一次 GitCode")
+                    return False
+            except Exception:
+                pass
             for sel in ("button:has-text('Authorize')", "text=Authorize",
                         "button:has-text('同意授权')", "text=同意授权",
-                        "button:has-text('授权')"):
+                        "button:has-text('授权')", "button:has-text('继续')",
+                        "text=确认登录"):
                 try:
                     el = oauth.locator(sel).first
                     if el.count() and el.is_visible():
@@ -3141,7 +3308,11 @@ def _gallery_oauth(url):
                 except Exception:
                     continue
             idle(2)
-        log("GitCode 授权页停在这：%s" % (oauth.url or "")[:100])
+        try:
+            tail = (oauth.inner_text("body") or "").replace("\n", " ")[:160]
+        except Exception:
+            tail = ""
+        log("GitCode 授权页停在这：%s ｜ %s" % ((oauth.url or "")[:100], tail))
         return False
     except Exception as e:
         log("GitCode 授权页异常：%s" % str(e)[:90])
@@ -3175,7 +3346,19 @@ def gallery_publish_monthly(force=False):
             log("查月任务状态失败：%s" % str(e)[:80])
     page = named_page("gallery", GALLERY, timeout=60000)
     page.bring_to_front()
-    ok, acct = gallery_me(page)
+    # gallery 站是独立 SSO：SPA 刚打开时 auth/me 会先 401（跳完授权链才 200），
+    # 原来只问一次就判「会话失效」，把整个月任务挡在门外（实测 12:33:43 那次）。
+    ok, acct = False, ""
+    for i in range(8):
+        ok, acct = gallery_me(page)
+        if ok:
+            break
+        if i == 3:
+            try:
+                page.reload(wait_until="domcontentloaded")
+            except Exception:
+                pass
+        idle(5)
     if not ok:
         log("作品展览馆网页会话没起来（auth/me 非成功）：需要在远程桌面打开 gallery 站登录一次")
         notify("gallery", "月任务：作品展览馆会话失效，请在远程桌面打开 gallery.developer.huaweicloud.com 登录一次",
@@ -3187,24 +3370,56 @@ def gallery_publish_monthly(force=False):
         % (acct[-8:], len(works), topic[:30], slug))
     shell = named_page("aishell", AISHELL, timeout=120000)
     shell.bring_to_front()
-    if not _wait_for(lambda: aishell_input(shell) is not None, 180, "AI Shell 输入框"):
+    ok_in = False
+    for _ in range(20):
+        if aishell_input(shell) is not None:
+            ok_in = True
+            break
+        if aishell_gate(shell):
+            idle(20)
+            continue
+        idle(10)
+    if not ok_in:
         log("AI Shell 没起来（%s），月任务先记手动" % safe_url(shell)[:80])
         notify("gallery", "月任务：AI Shell 打不开，请到远程桌面手动发布", once_key="gallery-shell")
         defer_action("publish_work_gallery", "在开发者作品展览馆中发布作品", 30,
                      gallery_publish_monthly, tries=1)
         return False
     sent = set()
+    tried_oauth = set()
     work_id = ""
     txt = ""
+    today = time.strftime("%Y-%m-%d")
     deadline = time.time() + GALLERY_WAIT_MIN * 60
     t_start = time.time()
+    run = _gallery_run_load()
+    if run.get("date") == today and run.get("slug") and not run.get("done"):
+        if aishell_resume(shell, run.get("title") or ""):
+            slug = run["slug"]
+            topic = run.get("topic") or topic
+            sent = set(run.get("sent") or [])
+            tried_oauth = set(run.get("oauth") or [])
+            log("月任务：接上今天没跑完的会话（目录 %s，已完成阶段 %s）"
+                % (slug, ", ".join(sorted(sent)) or "无"))
+        else:
+            log("月任务：没找到上一轮会话，按新会话重跑")
+
+    def _mark(stage):
+        _gallery_run_save({"date": today, "slug": slug, "topic": topic, "stage": stage,
+                           "sent": sorted(sent), "oauth": sorted(tried_oauth),
+                           "done": False})
+
+    last_len, last_change, nudges = 0, time.time(), 0
     while time.time() < deadline:
         txt = aishell_text(shell)
         flat = txt.replace("\n", " ")
+        if len(flat) != last_len:
+            last_len, last_change = len(flat), time.time()
         if "create" not in sent:
             sent.add("create")
             log("阶段 → 让 AI 生成作品（目录 %s）" % slug)
             aishell_say(shell, GALLERY_CREATE_PROMPT.format(slug=slug, topic=topic))
+            _mark("create")
             idle(10)
             continue
         # 只认 AI 回话里才会出现的产出信号：我们自己的指令里没有这些字，避免指令一回显就误判完成
@@ -3213,21 +3428,28 @@ def gallery_publish_monthly(force=False):
             sent.add("publish")
             log("阶段 → AI 说作品写好了，发装 skill + 发布指令")
             aishell_say(shell, GALLERY_SKILL + "\n请将当前项目发布至开发者作品展览馆。")
+            _mark("publish")
             idle(10)
             continue
+        # 授权链接：短链过期/换新都要能重试，所以按 URL 去重而不是只做一次
         m = GALLERY_OAUTH_RE.search(txt)
-        if m and "oauth" not in sent:
-            sent.add("oauth")
-            log("阶段 → AI 给了 GitCode 授权链接，自动走完授权")
-            if not _gallery_oauth(m.group(0)):
-                log("GitCode 授权没走完（可能要手动在远程桌面点一下）")
-            aishell_say(shell, "登录完成，GitCode 授权已完成，请继续发布流程")
+        if m and m.group(0) not in tried_oauth:
+            tried_oauth.add(m.group(0))
+            log("阶段 → AI 给了 GitCode 授权链接，自动走完授权（%s）" % m.group(0)[:70])
+            if _gallery_oauth(m.group(0)):
+                aishell_say(shell, "GitCode 授权已完成。请继续：建仓 → push → 列出可投稿活动选第 1 个 "
+                                   "→ 直接提交发布（我确认发布，不用再问我），发完把作品链接给我。")
+            else:
+                aishell_say(shell, "授权链接过期或需要密码，请重新生成一条 GitCode 授权登录链接给我。")
+            _mark("oauth")
             idle(10)
             continue
         if GALLERY_ASK_CAMP_RE.search(flat) and "camp" not in sent:
             sent.add("camp")
-            log("阶段 → AI 列出可投稿活动，回第 1 个")
-            aishell_say(shell, "1")
+            log("阶段 → AI 列出可投稿活动，回第 1 个（同时预授权发布）")
+            aishell_say(shell, "1 —— 投第 1 个可投稿活动。作品名、封面、简介就按你上面的方案，"
+                               "不需要再问我，直接提交发布，发完把作品链接给我。")
+            _mark("camp")
             idle(10)
             continue
         m = GALLERY_WORKID_RE.search(txt)
@@ -3240,14 +3462,26 @@ def gallery_publish_monthly(force=False):
             sent.add("publish")
             log("阶段 → AI 10 分钟没交作品，直接发装 skill + 发布指令兜底")
             aishell_say(shell, GALLERY_SKILL + "\n请将当前项目发布至开发者作品展览馆。")
+            _mark("publish")
+        # AI 停下来问人 / 卡在等授权时，5 分钟催一次（有上限，避免刷屏污染上下文）
+        elif time.time() - last_change > 300 and nudges < 6:
+            nudges += 1
+            last_change = time.time()
+            log("月任务：AI 5 分钟没动静 → 催一次（第 %d 次）" % nudges)
+            aishell_say(shell, "请继续推进别停：把代码推到你 GitCode 的仓库，再把作品真正提交到可投稿活动；"
+                               "如果还卡在等 GitCode 授权，请重新生成一条授权登录链接给我（旧链接会过期）；"
+                               "其它按最优方案直接做，不用再问我。")
         idle(15)
     flat = txt.replace("\n", " ")
     if not GALLERY_DONE_RE.search(flat):
+        _mark("timeout")
         log("月任务：%d 分钟没走完发布（末段正文：%s）" % (GALLERY_WAIT_MIN, flat[-200:]))
         notify("gallery", "月任务：AI Shell 没走完发布，去远程桌面手动收一下", once_key="gallery-fail")
         defer_action("publish_work_gallery", "在开发者作品展览馆中发布作品", 60,
                      gallery_publish_monthly, tries=1)
         return False
+    _gallery_run_save({"date": today, "slug": slug, "topic": topic, "stage": "done",
+                       "sent": sorted(sent), "oauth": sorted(tried_oauth), "done": True})
     pending_set("publish_work_gallery", "在开发者作品展览馆中发布作品", minutes=120)
     for _ in range(6):
         idle(20)
@@ -4276,7 +4510,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             q = parse_qs(urlparse(self.path).query)
             job = {"kind": "frames", "target": q.get("t", ["show"])[0],
-                   "click": q.get("click", [""])[0], "result": None, "done": False}
+                   "click": q.get("click", [""])[0],
+                   "limit": int(q.get("n", ["400"])[0] or 400), "result": None, "done": False}
             with JOB_CV:
                 JOBS.append(job)
                 JOB_CV.notify_all()
@@ -4333,8 +4568,10 @@ class Handler(BaseHTTPRequestHandler):
             if not re.match(r"^[a-z0-9_-]{2,20}$", name or ""):
                 self._send('{"error":"name 不合法"}', code=400)
                 return
-            if not url.startswith((DEVSTATION, GALLERY)):
-                self._send('{"error":"只允许 devstation / gallery 域名"}', code=400)
+            if not (url.startswith((DEVSTATION, GALLERY)) or
+                    re.match(r"^https://([a-z0-9-]+\.)*(huaweicloud|atomgit|gitcode)\.com/", url or "")):
+                self._send('{"error":"只允许 devstation / gallery / *.huaweicloud.com / atomgit|gitcode 域名"}',
+                           code=400)
                 return
             with JOB_CV:
                 JOBS.append({"kind": "page", "name": name, "url": url,
@@ -4342,6 +4579,22 @@ class Handler(BaseHTTPRequestHandler):
                 JOB_CV.notify_all()
             self._send(json.dumps({"queued": True, "name": name, "url": url},
                                   ensure_ascii=False))
+            return
+        if self.path.startswith("/say"):
+            # 排查用（仅 BOX_DEBUG=1）：直接往 AI Shell 说一句话，人工接续卡住的会话
+            if os.getenv("BOX_DEBUG", "0") != "1":
+                self._send('{"error":"BOX_DEBUG=0"}', code=403)
+                return
+            q = parse_qs(urlparse(self.path).query)
+            text = (q.get("text") or [""])[0]
+            if not text:
+                self._send('{"error":"缺 text"}', code=400)
+                return
+            with JOB_CV:
+                JOBS.append({"kind": "say", "target": q.get("t", ["aishell"])[0], "text": text,
+                             "result": None, "done": False})
+                JOB_CV.notify_all()
+            self._send(json.dumps({"queued": True, "text": text[:60]}, ensure_ascii=False))
             return
         if self.path.startswith("/bind"):
             # 排查用：直接看 / 修 hands-on-agent 的 GitCode 绑定（周任务记账的前置条件）

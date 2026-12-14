@@ -7,6 +7,88 @@
 
 ---
 
+## [0.3.7] — 2026-12-14
+
+### 修复：月任务在 AI Shell 「输入框 180 秒超时」，永远发不出去
+
+**症状**：0.3.6 上线后手动点「立即跑一次」，日志稳定停在
+
+```
+等 AI Shell 输入框 超时（180 秒）
+AI Shell 没起来（https://devstation.developer.huaweicloud.com/aidevspace?target=/aishell...）
+⚠️ 告警[gallery]：月任务：AI Shell 打不开，请到远程桌面手动发布
+```
+
+**根因**：AI Shell 的真输入框不在 devstation 主文档里，而在它挂的**跨源 iframe**
+（`https://5173-<id>.workspace.developer.huaweicloud.com/aishell`）里。实测主文档
+`iframe=2 / textarea=0 / contenteditable=0`，iframe 内部 `contenteditable=1`，
+左下角写着「Enter 发送｜Shift+Enter 换行」。原实现只在主文档里找 `textarea /
+[contenteditable]`，必然超时。
+
+**改法**：`aishell_input() / aishell_text()` 改成跨 frame 找 —— 先取
+`workspace.developer.huaweicloud.com` 或 URL 含 `/aishell` 的 frame，找不到再退化成全部
+frame；读回话也是把各 frame 的 `body.inner_text` 拼起来（AI 的正文在 iframe 里）。
+发送仍是「填字 + Enter」，不改交互习惯。
+
+修完后实测：AI 收到指令 → 写作品 → `git init` 提交 → 起 `:8000` → 装 skill、拿 STS、出封面/
+简介/详情包、`check-gates --strict` 全过，到「等你 GitCode 授权」这一步约 7 分钟。
+
+### 新增：体验版空间被释放时自动拉起来
+
+体验版容器 3 小时释放，释放后 devstation 只剩「立即开通 / 重新进入」。之前这种情况同样会
+卡到超时；现在 `aishell_gate()` 认这几个门槛词并自动点一下，然后继续等输入框（最多约 5 分钟），
+仍失败才告警。
+
+### 修复：授权链接的 `code=` 被 `code_challenge=` 骗到，误报「授权已完成」
+
+授权页本身带 `&code_challenge=…`（PKCE），原判定 `"code=" in url` 于是「刚打开授权页」就被当成
+「已回跳授权成功」，程序立刻对 AI 说「授权已完成」，AI 随后去建仓，一路 401。现在只认真正的回跳
+参数 `[?&]code=<字母数字>`，并额外认页面正文里的「授权成功 / 已授权 / 登录成功」；**没成功就明说
+没成功**，请 AI 重新生成一条链接（短链会过期）。
+
+### 修复：`acs.atomgit.com` 短链不认、atomgit 没有 GitCode 账号 SSO
+
+授权短链形如 `https://acs.atomgit.com/s/<id>`，原正则只认 `gitcode.com/oauth/authorize`，现在一并
+认。但容器里打开会先跳 `atomgit.com/login` —— 该站只有「小程序 / 短信 / 密码 / 微信扫码」四种登录，
+**没有 GitCode 账号 SSO**（`gitcode.com` 登录态不通用），所以这一步躲不过人工：在远程桌面登录
+一次 atomgit.com，cookie 落在 `data/box-profile` 之后，后续每次都能自动点授权。
+失败时日志带「授权页停在这：URL ｜ 页面正文前 160 字」，一眼区分「登录墙」和「按钮点错」。
+
+### 修复：gallery 站刚打开时 `auth/me` 先 401，被误判「会话失效」
+
+作品展览馆是独立 SSO，SPA 打开瞬间 `auth/me` 仍 401（跳完授权链才 200），原实现只问一次就放弃，
+整个月任务被挡在门口（实测 12:33 那次一行日志就结束了）。现在 8 次轮询（每 5 秒，第 4 次前后
+reload 一次）。修完实测 `auth/me` 200、`me/works` 取到 2 个已发布作品。
+
+### 新增：月任务会话恢复（重启/补跑不重来）
+
+`data/gallery_run.json`（0600）记日期、目录、阶段、已用过的授权链接；容器重启或补跑时先
+`aishell_resume()` 点回上一轮会话接着做，不让 AI 再从头写一遍（一轮 20–40 分钟）。同时修掉一个
+让它永远失败的 bug：遍历 frame 的循环在第一个 frame（主文档，0 项）之后无条件 `break`，根本没
+检查到 iframe —— 所以之前每次都打「没找到上一轮会话」。实测日志「已切回会话：Canvas呼吸粒子星座单页实现」。
+
+### 新增：AI 5 分钟没动静就催一次（上限 6 次）
+
+催的话术里带「还卡在等授权就重新生成一条链接」，不会替人乱点按钮；催满 6 次仍不动就照旧告警。
+
+### 现状说明（这条月任务该不该开自动）
+
+- 「在开发者作品展览馆中发布作品」**本月已计过账**：`is_finish=true, completed_times=1`，
+  周期 `MONTHLY`、`task_limit=1`，任务期到 `2026-12-31 15:59`。本月再发作品不再给 200 分。
+- 平台公告：该任务 **2026-12-25 00:00 下线**，之后发布作品不再发放成长积分；开发者成长计划
+  `2026-12-31` 结束，剩余积分届时过期。
+- 所以月任务保持默认「手动」，功能留作备用；要验完整发布链路，先按上面那条在远程桌面登录一次
+  atomgit.com。
+
+### 调试接口（仅 `BOX_DEBUG=1`）
+
+- `POST /say?t=aishell&text=…`：直接对 AI Shell 说一句话，人工接续卡住的会话。
+- `POST /page?name=…&url=…`：白名单放宽到 `*.huaweicloud.com` + `atomgit.com` / `gitcode.com`。
+- `POST /frames?t=…&n=6000`：frame 文本长度可调（排查跨域 iframe 必须看长文）。
+- 默认 `BOX_DEBUG=0`，以上端点一律不响应。
+
+---
+
 ## [0.3.6] — 2026-12-14
 
 ### 新增：月任务「在开发者作品展览馆中发布作品」（200 分/月），默认手动
