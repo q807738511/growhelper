@@ -7,6 +7,38 @@
 
 ---
 
+## [0.3.8] — 2026-12-14
+
+### 移除：开发者作品展览馆月任务（整条链路下线）
+
+**原因**：平台公告「在开发者作品展览馆中发布作品」任务 **2026-12-25 00:00:00 下线**，之后
+发布作品不再发放成长积分；成长计划本身 **2026-12-31 结束**，剩余积分到期作废。这条链路
+再也刷不出分，留着只是每天多跑一次 20~40 分钟的 AI Shell 会话，还占体验版核时。
+
+**删掉的东西**（不只是关开关）：
+
+- 任务表项 `publish_work_gallery`（「在开发者作品展览馆中发布作品」+200/月），
+  `TASK_META` / `TASK_OPEN` 由 14 项变成 **13 项**；控制台「概览」「故障切换」不再出现这一行。
+- 控制台「系统管理 → 运行控制」里的**月任务开关**（手动/自动下拉 + 「立即跑一次」+ 说明行），
+  以及对应前端脚本 `renderGallery() / loadGallery()`。
+- 后端整块展馆逻辑：`gallery_conf() / gallery_conf_save() / _gallery_get() / gallery_me() /
+  gallery_my_works() / _gallery_topic() / _gallery_oauth() / gallery_publish_monthly()`，
+  以及只为它服务的 AI Shell 助手 `aishell_input() / aishell_text() / aishell_gate() /
+  aishell_resume() / aishell_say() / _aishell_frames()` 和会话恢复状态 `gallery_run.json`。
+- 接口与入口：`GET/POST /api/gallery`、`POST /say`、`POST /task?tag=publish_work_gallery` 全部移除
+  （现在返回 404）。`/page` 域名白名单顺带收回到 `*.huaweicloud.com` 与 `gitcode.com`，
+  不再放行 `atomgit.com`（那是授权排查用的，随链路一起走）。
+- 日任务主流程里「月任务环节」那一段调用及其告警（`⚠️ 告警[gallery]`）。
+
+**升级提示**：
+
+- 环境变量 `GALLERY_MODE` / `GALLERY_WAIT_MIN` 已失效，写在新 compose 里不会报错但也没作用。
+- 老数据目录里的 `gallery_conf.json`、`gallery_run.json`、`alerts.jsonl` 里的 `gallery` 历史告警
+  可以留着（不读），也可以直接删。
+- 日任务、周任务、云端实践、AI 云原生案例/Issue、鸿蒙站点任务全部不受影响。
+
+---
+
 ## [0.3.7] — 2026-12-14
 
 ### 修复：月任务在 AI Shell 「输入框 180 秒超时」，永远发不出去
