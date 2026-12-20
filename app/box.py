@@ -41,7 +41,7 @@ HANDS_ON = "https://hands-on-agent.developer.huaweicloud.com/#tasks"
 
 BASE = "https://grow-dataset.developer.huaweicloud.com/api/v1/hdgrowservice"
 
-VERSION = "0.3.9"
+VERSION = "0.3.10"
 PORT = int(os.getenv("BOX_PORT", "8799"))
 VNC_PORT = os.getenv("VNC_PORT", "8898")
 # noVNC/websockify 只在容器内监听（host 网络下绑 127.0.0.1 = 仅本机可达），对外统一走 BOX_PORT
@@ -4204,6 +4204,16 @@ def wait_login():
     """
     fails = 0
     while True:
+        # 维护期接口 502 时主循环会一直停在 wait_login，公告与调度快照得在这里也刷新，
+        # 否则顶栏公告条（正是维护期最该看的东西）和下次执行时间都拿不到。
+        try:
+            refresh_notices()
+        except Exception as e:
+            log("公告探测异常：%s" % str(e)[:80])
+        try:
+            STATE["schedule"] = sched_state()
+        except Exception:
+            pass
         try:
             info = probe_alive(tries=2)
             STATE.update(state="live", user=info.get("domain_name"), points=info.get("total_points"))
@@ -4305,6 +4315,10 @@ def main():
         show.bring_to_front()
 
         try:
+            try:
+                STATE["schedule"] = sched_state()
+            except Exception:
+                pass
             wait_login()
             last_keep = 0.0
             while True:
