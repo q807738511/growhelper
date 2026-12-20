@@ -9,6 +9,8 @@
 """
 import http.client
 import base64
+import datetime
+import hashlib
 import json
 import os
 import re
@@ -39,13 +41,15 @@ HANDS_ON = "https://hands-on-agent.developer.huaweicloud.com/#tasks"
 
 BASE = "https://grow-dataset.developer.huaweicloud.com/api/v1/hdgrowservice"
 
-VERSION = "0.3.8"
+VERSION = "0.3.9"
 PORT = int(os.getenv("BOX_PORT", "8799"))
 VNC_PORT = os.getenv("VNC_PORT", "8898")
 # noVNC/websockify 只在容器内监听（host 网络下绑 127.0.0.1 = 仅本机可达），对外统一走 BOX_PORT
 VNC_HOSTPORT = os.getenv("VNC_HOSTPORT", "127.0.0.1:%s" % VNC_PORT)
 KEEPALIVE_MIN = int(os.getenv("KEEPALIVE_MIN", "5"))
 RUN_AT = os.getenv("RUN_AT", "00:10")
+SCHED_SEED = os.getenv("SCHED_SEED", "").strip()   # 可选盐：改了就换一套随机时刻
+WEEKLY_DONE = DATA / "weekly_done.txt"
 POLL_SEC = int(os.getenv("LOGIN_POLL_SEC", "20"))
 PRACTICE_WAIT_MIN = int(os.getenv("PRACTICE_WAIT_MIN", "10"))
 
@@ -76,7 +80,8 @@ AIDEV_ISSUE_REPO = os.getenv("AIDEV_ISSUE_REPO", "Lingxi-HandsOn/PracticeHub").s
 AI_FILE = DATA / "ai_config.json"
 AI_DEFAULTS = {"enabled": False, "base": "", "model": "", "key": "", "temperature": 0.6}
 AI_LAST = {"at": None, "ok": None, "msg": ""}
-STATE.update({"alerts": [], "tasks": [], "summary": {}, "star": None, "alerted": {}})
+STATE.update({"alerts": [], "tasks": [], "summary": {}, "star": None, "alerted": {},
+              "notices": {"at": None, "items": [], "error": ""}})
 PAGES = {}
 _CTX = None
 
@@ -776,6 +781,94 @@ def mark_daily_done(day):
         DONE_FILE.write_text(day)
     except Exception as e:
         log("写 daily_done 失败：%s" % e)
+
+
+# ---------------- 哈希随机调度 ----------------
+# 规则（0.3.9）：RUN_AT 默认 00:10，每天/每周一 00:10:59 用哈希把「今天/本周」的随机时刻算出来，
+# 到点才跑；跑完这个周期就不再跑，等下一个 00:10:59 重新算。
+# 日任务窗口 00:11:59–23:51:59；周任务窗口 周一 00:11:59–周日 23:51:59。
+def _hhmm_sec(s, default="00:10"):
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})(?::(\d{2}))?", str(s or ""))
+    if not m:
+        m = re.match(r"^\s*(\d{1,2}):(\d{2})", default)
+    return int(m.group(1)) % 24 * 3600 + int(m.group(2)) * 60 + int(m.group(3) or 0)
+
+
+def _sched_anchor(day):
+    """某天的 RUN_AT 时刻 + 59 秒（默认 RUN_AT=00:10 → 00:10:59；改 RUN_AT 跟着变）。"""
+    return datetime.datetime.combine(day, datetime.time()) + datetime.timedelta(seconds=_hhmm_sec(RUN_AT) + 59)
+
+
+def _sched_day_end(day):
+    """窗口上界：当天 23:51:59（不随 RUN_AT 变，留 8 分钟到零点）。"""
+    return datetime.datetime.combine(day, datetime.time(23, 51, 59))
+
+
+def _sched_hash(*parts):
+    raw = "|".join(str(x) for x in parts) + "|" + SCHED_SEED
+    return int(hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16], 16)
+
+
+def daily_window(now=None):
+    """(日期, 锚点, 目标时刻)：锚点 = 当天 RUN_AT:59（默认 00:10:59），
+    目标落在「锚点 + 60 秒」到当天 23:51:59 之间（默认即 00:11:59–23:51:59）。"""
+    now = now or datetime.datetime.now()
+    anchor = _sched_anchor(now.date())
+    day = anchor.date()
+    lo = anchor + datetime.timedelta(seconds=60)
+    hi = _sched_day_end(day)
+    span = int((hi - lo).total_seconds())
+    if span <= 0:                       # RUN_AT 设得太晚：窗口收成锚点本身，不越界
+        return day, anchor, anchor
+    return day, anchor, lo + datetime.timedelta(seconds=_sched_hash("daily", day.isoformat()) % (span + 1))
+
+
+def weekly_window(now=None):
+    """(ISO 周键, 锚点, 目标时刻)：锚点 = 周一 RUN_AT:59（默认 00:10:59），
+    目标落在「锚点 + 60 秒」到周日 23:51:59 之间（默认即周一 00:11:59–周日 23:51:59）。"""
+    now = now or datetime.datetime.now()
+    monday = now.date() - datetime.timedelta(days=now.weekday())
+    iso = monday.isocalendar()
+    key = "%d-W%02d" % (iso[0], iso[1])
+    anchor = _sched_anchor(monday)
+    lo = anchor + datetime.timedelta(seconds=60)
+    hi = _sched_day_end(monday + datetime.timedelta(days=6))
+    span = int((hi - lo).total_seconds())
+    if span <= 0:
+        return key, anchor, anchor
+    return key, anchor, lo + datetime.timedelta(seconds=_sched_hash("weekly", key) % (span + 1))
+
+
+def sched_state(now=None):
+    """调度快照 + 当前该不该跑（主循环和测试都用这一份）。"""
+    now = now or datetime.datetime.now()
+    dday, danchor, dtarget = daily_window(now)
+    wkey, wanchor, wtarget = weekly_window(now)
+    ddone = daily_done_date() == dday.isoformat()
+    wdone = weekly_done_key() == wkey
+    return {
+        "daily": {"day": dday.isoformat(), "anchor": danchor.strftime("%Y-%m-%d %H:%M:%S"),
+                  "at": dtarget.strftime("%Y-%m-%d %H:%M:%S"), "done": ddone,
+                  "due": (not ddone) and now >= danchor and now >= dtarget},
+        "weekly": {"week": wkey, "anchor": wanchor.strftime("%Y-%m-%d %H:%M:%S"),
+                   "at": wtarget.strftime("%Y-%m-%d %H:%M:%S"), "done": wdone,
+                   "due": (not wdone) and now >= wanchor and now >= wtarget},
+        "run_at": RUN_AT,
+    }
+
+
+def weekly_done_key():
+    try:
+        return WEEKLY_DONE.read_text().strip()
+    except Exception:
+        return ""
+
+
+def mark_weekly_done(key):
+    try:
+        WEEKLY_DONE.write_text(key)
+    except Exception as e:
+        log("写 weekly_done 失败：%s" % e)
 
 
 def probe_alive(tries=3, gap=4):
@@ -3305,86 +3398,94 @@ def refresh_summary():
     return "ok"
 
 
-def run_daily(today, force=False):
-    log("—— 日任务开始 ——" )
-    try:
-        r = api(PAGES["grow"], BASE + "/user/sign-in", "POST", {}).get("data") or {}
-        log("签到返回：%s" % json.dumps(r, ensure_ascii=False)[:160])
-    except AuthExpired:
-        STATE["state"] = "need_login"
-        log("签到失败：登录态失效")
-        return
-    except Exception as e:
-        log("签到失败：%s" % e)
-    try:
-        view_case_daily()
-    except AuthExpired:
-        STATE["state"] = "need_login"
-        log("浏览案例环节登录态失效")
-    except Exception as e:
-        log("浏览案例环节异常：%s" % e)
-    if os.getenv("DO_DEVSPACE", "1") == "1":
+def run_daily(today, force=False, scope="all"):
+    """scope: all=日+周（手动「立即跑一次」）/ daily=只跑日任务 / weekly=只跑周任务。"""
+    if scope == "weekly":
+        log("—— 周任务开始 ——")
+    else:
+        log("—— 日任务开始 ——" if scope == "all" else "—— 日任务开始（仅日任务）——")
+    if scope != "weekly":
         try:
-            enter_devspace_daily()
+            r = api(PAGES["grow"], BASE + "/user/sign-in", "POST", {}).get("data") or {}
+            log("签到返回：%s" % json.dumps(r, ensure_ascii=False)[:160])
         except AuthExpired:
             STATE["state"] = "need_login"
-            log("DevSpace 环节登录态失效")
+            log("签到失败：登录态失效")
+            return
         except Exception as e:
-            log("DevSpace 环节异常：%s" % e)
-    else:
-        log("跳过 DevSpace（DO_DEVSPACE=0）")
-    if os.getenv("DO_STAR", "1") == "1":
+            log("签到失败：%s" % e)
         try:
-            star_case_daily()
+            view_case_daily()
         except AuthExpired:
             STATE["state"] = "need_login"
-            log("Star 环节登录态失效")
-        except BrowserDead:
-            raise
+            log("浏览案例环节登录态失效")
         except Exception as e:
-            log("Star 环节异常：%s" % e)
-    else:
-        log("跳过 Star 任务（DO_STAR=0）")
+            log("浏览案例环节异常：%s" % e)
+        if os.getenv("DO_DEVSPACE", "1") == "1":
+            try:
+                enter_devspace_daily()
+            except AuthExpired:
+                STATE["state"] = "need_login"
+                log("DevSpace 环节登录态失效")
+            except Exception as e:
+                log("DevSpace 环节异常：%s" % e)
+        else:
+            log("跳过 DevSpace（DO_DEVSPACE=0）")
+        if os.getenv("DO_STAR", "1") == "1":
+            try:
+                star_case_daily()
+            except AuthExpired:
+                STATE["state"] = "need_login"
+                log("Star 环节登录态失效")
+            except BrowserDead:
+                raise
+            except Exception as e:
+                log("Star 环节异常：%s" % e)
+        else:
+            log("跳过 Star 任务（DO_STAR=0）")
     if os.getenv("DO_AIDEV", "1") == "1":
-        try:
-            ai_native_case_daily()
-        except AuthExpired:
-            STATE["state"] = "need_login"
-            log("AI云原生案例环节登录态失效")
-        except BrowserDead:
-            raise
-        except Exception as e:
-            log("AI云原生案例环节异常：%s" % e)
-        try:
-            ai_native_issue_weekly()
-        except AuthExpired:
-            STATE["state"] = "need_login"
-            log("AI云原生 Issue 环节登录态失效")
-        except BrowserDead:
-            raise
-        except Exception as e:
-            log("AI云原生 Issue 环节异常：%s" % e)
-        try:
-            weekly_agent_tasks()
-        except AuthExpired:
-            STATE["state"] = "need_login"
-            log("每周 Agent 任务环节登录态失效")
-        except BrowserDead:
-            raise
-        except Exception as e:
-            log("每周 Agent 任务环节异常：%s" % e)
+        if scope != "weekly":
+            try:
+                ai_native_case_daily()
+            except AuthExpired:
+                STATE["state"] = "need_login"
+                log("AI云原生案例环节登录态失效")
+            except BrowserDead:
+                raise
+            except Exception as e:
+                log("AI云原生案例环节异常：%s" % e)
+        if scope != "daily":
+            try:
+                ai_native_issue_weekly()
+            except AuthExpired:
+                STATE["state"] = "need_login"
+                log("AI云原生 Issue 环节登录态失效")
+            except BrowserDead:
+                raise
+            except Exception as e:
+                log("AI云原生 Issue 环节异常：%s" % e)
+            try:
+                weekly_agent_tasks()
+            except AuthExpired:
+                STATE["state"] = "need_login"
+                log("每周 Agent 任务环节登录态失效")
+            except BrowserDead:
+                raise
+            except Exception as e:
+                log("每周 Agent 任务环节异常：%s" % e)
     else:
         log("跳过 AI 云原生实践中心任务（DO_AIDEV=0）")
-    try:
-        tasks = harmony_tasks()
-        cp = next((t for t in tasks if t.get("task_key") == "cloud-practice"), None)
-        if is_done(cp):
-            log("云端实践本周已完成，跳过")
-            STATE["practice"] = "done"
-        else:
-            run_practice()
-    except Exception as e:
-        log("云端实践检查失败：%s" % e)
+    if scope != "daily":
+        try:
+            tasks = harmony_tasks()
+            cp = next((t for t in tasks if t.get("task_key") == "cloud-practice"), None)
+            if is_done(cp):
+                log("云端实践本周已完成，跳过")
+                STATE["practice"] = "done"
+            else:
+                run_practice()
+        except Exception as e:
+            log("云端实践检查失败：%s" % e)
     try:
         info = grow_info()
         STATE.update(points=info.get("total_points"), user=info.get("domain_name"))
@@ -3392,33 +3493,90 @@ def run_daily(today, force=False):
         done = [t.get("title") for t in (grow_tasks().get("records") or []) if t.get("is_finish")]
         log("成长中心已完成 %d 项" % len(done))
         refresh_summary()
-        left = [t.get("title") for t in (STATE.get("tasks") or [])
-                if not t.get("done") and t.get("tag") not in PENDING]
-        if PENDING:
-            log("待平台记账：%s（保活时复查）" % "、".join(v["title"] for v in PENDING.values()))
-        if left:
-            notify("daily", "日任务跑完，仍未完成：%s（%s 分）" % ("、".join(left), STATE.get("points")),
-                   once_key="daily-left-" + today)
+        if scope == "weekly":
+            log("周任务环节跑完（%s 分）" % STATE.get("points"))
         else:
-            log("✅ 9 项任务全部完成（%s 分）" % STATE.get("points"))
+            left = [t.get("title") for t in (STATE.get("tasks") or [])
+                    if not t.get("done") and t.get("tag") not in PENDING]
+            if PENDING:
+                log("待平台记账：%s（保活时复查）" % "、".join(v["title"] for v in PENDING.values()))
+            if left:
+                notify("daily", "日任务跑完，仍未完成：%s（%s 分）" % ("、".join(left), STATE.get("points")),
+                       once_key="daily-left-" + today)
+            else:
+                log("✅ 9 项任务全部完成（%s 分）" % STATE.get("points"))
     except Exception as e:
         log("复查失败：%s" % e)
-    try:
-        grow = {t.get("task_tag"): bool(t.get("is_finish"))
-                for t in (grow_tasks().get("records") or [])}
-        harm = {t.get("task_key"): (t.get("today_status") or t.get("record_status"))
-                for t in harmony_tasks()}
-        rep = {"date": today, "points": STATE.get("points"), "grow": grow, "harmony": harm,
-               "at": time.strftime("%Y-%m-%d %H:%M:%S")}
-        (DATA / ("report_%s.json" % today)).write_text(json.dumps(rep, ensure_ascii=False, indent=1))
-        log("已写日报 report_%s.json" % today)
-    except Exception as e:
-        log("写日报失败：%s" % e)
+    if scope != "weekly":
+        try:
+            grow = {t.get("task_tag"): bool(t.get("is_finish"))
+                    for t in (grow_tasks().get("records") or [])}
+            harm = {t.get("task_key"): (t.get("today_status") or t.get("record_status"))
+                    for t in harmony_tasks()}
+            rep = {"date": today, "points": STATE.get("points"), "grow": grow, "harmony": harm,
+                   "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+            (DATA / ("report_%s.json" % today)).write_text(json.dumps(rep, ensure_ascii=False, indent=1))
+            log("已写日报 report_%s.json" % today)
+        except Exception as e:
+            log("写日报失败：%s" % e)
     if STATE.get("state") == "need_login":
         raise AuthExpired("日任务期间掉登录")
 
 
+NOTICE_TAG_RE = re.compile(r"<[^>]+>")
+NOTICE_DOM_JS = """() => {
+    const seen = [];
+    const push = (t) => { t = (t || '').replace(/\\s+/g, ' ').trim(); if (t && !seen.includes(t)) seen.push(t); };
+    document.querySelectorAll('.announcement-item, .announcement-rich').forEach(e => {
+        const t = (e.innerText || '').trim();
+        if (t && t.length > 6 && !/^【?公告】?$/.test(t)) push(t.replace(/^【公告】\\s*/, ''));
+    });
+    return seen;
+}"""
+
+
+def refresh_notices(page=None):
+    """探测平台公告：先读页面 DOM（维护期接口 502，公告写在前端静态里），再补接口里的条目。"""
+    page = page or PAGES.get("grow")
+    items, err = [], ""
+    if page is not None:
+        try:
+            for t in (page.evaluate(NOTICE_DOM_JS) or []):
+                t = re.sub(r"\s+", " ", str(t)).strip()
+                if t and len(t) > 6 and not any(t in x["text"] or x["text"] in t for x in items):
+                    items.append({"id": "", "text": t, "src": "dom"})
+        except Exception as e:
+            err = str(e)[:80]
+        try:
+            r = inpage(page, BASE + "/servlet/announcements")
+            if (r or {}).get("status") == 200:
+                j = json.loads(r["text"])
+                for a in (j.get("data") or []):
+                    t = NOTICE_TAG_RE.sub("", str(a.get("content") or a.get("title") or ""))
+                    t = re.sub(r"\s+", " ", t).strip()
+                    if t and not any(t in x["text"] or x["text"] in t for x in items):
+                        items.append({"id": str(a.get("id") or ""), "text": t, "src": "api"})
+        except Exception as e:
+            err = err or str(e)[:80]
+    items = items[:5]      # 最多容纳 5 则公告
+    old = STATE.get("notices") or {}
+    old_sig = [x.get("text") for x in (old.get("items") or [])]
+    new_sig = [x["text"] for x in items]
+    STATE["notices"] = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "items": items,
+                        "error": ("" if items else err)}
+    if new_sig != old_sig:
+        if new_sig:
+            log("📢 平台公告：%s" % " ｜ ".join(new_sig)[:180])
+        elif old_sig:
+            log("平台公告已撤下")
+    return STATE["notices"]
+
+
 def keepalive():
+    try:
+        refresh_notices()
+    except Exception as e:
+        log("公告探测异常：%s" % str(e)[:80])
     mark("探活")
     info = probe_alive()
     pts = info.get("total_points")
@@ -3772,6 +3930,8 @@ class Handler(BaseHTTPRequestHandler):
                 "summary": STATE.get("summary") or {}, "tasks": STATE.get("tasks") or [],
                 "pending": list(PENDING.keys()),
                 "alerts": STATE.get("alerts") or [], "log": STATE.get("log") or [],
+                "notices": STATE.get("notices") or {},
+                "schedule": STATE.get("schedule") or {},
                 "vnc_port": VNC_PORT, "busy": bool(BUSY), "version": VERSION,
             }, ensure_ascii=False))
             return
@@ -4148,13 +4308,16 @@ def main():
             wait_login()
             last_keep = 0.0
             while True:
-                today = time.strftime("%Y-%m-%d")
-                hhmm = time.strftime("%H:%M")
-                if daily_done_date() != today and hhmm >= RUN_AT:
+                now = datetime.datetime.now()
+                today = now.strftime("%Y-%m-%d")
+                st = sched_state(now)
+                STATE["schedule"] = st
+                # 00:10:59 之后才用哈希算「今天/本周」的随机时刻；到点且本周期没跑过才跑
+                if st["daily"]["due"]:
                     BUSY = True
                     try:
-                        run_daily(today)
-                        mark_daily_done(today)
+                        run_daily(st["daily"]["day"], scope="daily")
+                        mark_daily_done(st["daily"]["day"])
                     except AuthExpired:
                         STATE["state"] = "need_login"
                         log("日任务遇到掉登录 → 进入等待/自动重登，恢复后会补跑")
@@ -4165,6 +4328,23 @@ def main():
                         raise
                     except Exception as e:
                         log("日任务异常：%s" % str(e)[:160])
+                    finally:
+                        BUSY = False
+                if st["weekly"]["due"]:
+                    BUSY = True
+                    try:
+                        run_daily(today, scope="weekly")
+                        mark_weekly_done(st["weekly"]["week"])
+                    except AuthExpired:
+                        STATE["state"] = "need_login"
+                        log("周任务遇到掉登录 → 进入等待/自动重登，恢复后会补跑")
+                        BUSY = False
+                        wait_login()
+                        continue
+                    except BrowserDead:
+                        raise
+                    except Exception as e:
+                        log("周任务异常：%s" % str(e)[:160])
                     finally:
                         BUSY = False
                 if DEFER and not BUSY:

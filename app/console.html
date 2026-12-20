@@ -79,6 +79,18 @@ label.chk{display:flex;align-items:center;gap:6px;color:var(--fg);font-size:13px
 .sysrow .val{font-size:13px}
 .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(12px);background:#4b3d2c;color:#fdf6e7;padding:9px 16px;border-radius:8px;font-size:13px;opacity:0;pointer-events:none;transition:.22s;box-shadow:0 6px 16px rgba(60,45,26,.28);max-width:80vw}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+/* ---- 平台公告滚动条 ---- */
+.ticker{background:#fdf1d6;border-bottom:1px solid #ecd9ae;color:#7a5a1e;font-size:12.5px}
+.ticker .tkin{display:flex;align-items:center;gap:10px;max-width:1080px;margin:0 auto;padding:6px 24px;overflow:hidden}
+.tk-label{flex:0 0 auto;font-weight:600;color:#a8601a;white-space:nowrap;display:flex;align-items:center;gap:5px}
+.tk-label:before{content:"";width:6px;height:6px;border-radius:50%;background:#c98a2e;box-shadow:0 0 0 3px rgba(201,138,46,.18)}
+.tk-view{flex:1;min-width:0;overflow:hidden;white-space:nowrap;height:20px;line-height:20px;
+  -webkit-mask-image:linear-gradient(90deg,transparent 0,#000 22px,#000 calc(100% - 22px),transparent 100%);
+  mask-image:linear-gradient(90deg,transparent 0,#000 22px,#000 calc(100% - 22px),transparent 100%)}
+.tk-track{display:inline-block;white-space:nowrap;will-change:transform;padding-left:100%;
+  animation:tkmar 30s linear infinite}
+.ticker:hover .tk-track{animation-play-state:paused}
+@keyframes tkmar{from{transform:translateX(0)}to{transform:translateX(-100%)}}
 .foot{text-align:center;color:var(--dim);font-size:11.5px;padding:6px 0 0}
 @media (max-width:820px){
   .topin{padding:9px 12px;gap:10px}.brand{padding-right:10px}
@@ -103,6 +115,11 @@ label.chk{display:flex;align-items:center;gap:6px;color:var(--fg);font-size:13px
   <span id="st"><span class="dot"></span><span id="stx">读取中…</span></span>
  </div>
 </header>
+
+<div class="ticker" id="ticker" hidden><div class="tkin">
+  <span class="tk-label">成长平台公告映射</span>
+  <div class="tk-view"><div class="tk-track" id="tk_track"></div></div>
+</div></div>
 
 <main class="main">
   <section id="p-overview">
@@ -233,6 +250,21 @@ function renderOverview(d){
   $('#ver').textContent=d.version?('v'+d.version):'控制台';
 }
 
+var LASTNOT='';
+function renderNotices(n){
+  var box=$('#ticker'); if(!box)return;
+  var items=((n&&n.items)||[]).slice(0,5);
+  var txt=items.map(function(x,i){return '公告'+(i+1)+':['+x.text+']'}).join('| ');
+  if(!txt){box.hidden=true;LASTNOT='';return}
+  box.hidden=false;
+  if(txt===LASTNOT)return;
+  LASTNOT=txt;
+  var tr=$('#tk_track');
+  tr.innerHTML='<span>'+esc(txt)+'</span>';
+  tr.style.animation='none'; void tr.offsetHeight; tr.style.animation='';
+  tr.style.animationDuration=Math.max(16,Math.min(80,Math.round(txt.length*0.32)))+'s';
+}
+
 function renderLogs(d){
   var al=(d.alerts||[]).slice(0,20).map(function(a){
     return '<div class=alert><b>'+esc(a.kind)+'</b> '+esc(a.text)+' <span class=muted>'+esc(a.at)+'</span></div>'}).join('');
@@ -247,7 +279,7 @@ function load(){
     st.className=d.state==='live'?'live':(d.state==='need_login'?'need':'');
     $('#stx').textContent=d.state==='live'?('在线 · '+(d.user||'')):(d.state==='need_login'?'需要人工登录':('运行中（'+(d.state||'?')+'）'));
     $('#vnc').href=location.origin+'/vnc.html?autoconnect=1&resize=scale';
-    renderOverview(d);renderLogs(d);
+    renderOverview(d);renderLogs(d);renderNotices(d.notices);
     var busy=!!d.busy;
     ['#run','#relogin'].forEach(function(s){$(s).disabled=busy});
     Array.prototype.forEach.call(document.querySelectorAll('#fxlist button'),function(b){b.disabled=busy});
