@@ -266,7 +266,7 @@ function renderOverview(d){
     return '<tr><td>'+esc(t.title)+'</td><td>'+esc(t.points)+'</td><td class=wait>'+esc(t.cycle)+
            '</td><td class="'+(t.done?'yes':(isP?'wait':'no'))+'">'+esc(txt)+'</td></tr>'}).join('');
   $('#tasks tbody').innerHTML=rows||'<tr><td colspan=4 class=wait>还没拿到任务数据</td></tr>';
-  $('#tmeta').textContent=s.error?('汇总失败：'+s.error):'';
+  $('#tmeta').textContent=s.error?('汇总失败：'+s.error):(s.harmony_error?'鸿蒙任务接口不可用（已随平台下线），仅显示成长中心任务':'');
   $('#ver').textContent=d.version?('v'+d.version):'控制台';
 }
 
@@ -297,7 +297,7 @@ function load(){
   fetch('/api/summary',{cache:'no-store'}).then(function(r){return r.json()}).then(function(d){
     var st=$('#st');
     st.className=d.state==='live'?'live':(d.state==='need_login'?'need':'');
-    $('#stx').textContent=d.state==='live'?('在线 · '+(d.user||'')):(d.state==='need_login'?'需要人工登录':('运行中（'+(d.state||'?')+'）'));
+    $('#stx').textContent=d.state==='live'?('在线'+(d.user?' · '+d.user:'')):(d.state==='need_login'?'需要人工登录':('运行中（'+(d.state||'?')+'）'));
     $('#vnc').href=location.origin+'/vnc.html?autoconnect=1&resize=scale';
     renderOverview(d);renderLogs(d);renderNotices(d.notices);
     var busy=!!d.busy;

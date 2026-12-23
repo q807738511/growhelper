@@ -41,7 +41,7 @@ HANDS_ON = "https://hands-on-agent.developer.huaweicloud.com/#tasks"
 
 BASE = "https://grow-dataset.developer.huaweicloud.com/api/v1/hdgrowservice"
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 PORT = int(os.getenv("BOX_PORT", "8799"))
 VNC_PORT = os.getenv("VNC_PORT", "8898")
 # noVNC/websockify 只在容器内监听（host 网络下绑 127.0.0.1 = 仅本机可达），对外统一走 BOX_PORT
@@ -747,7 +747,17 @@ def ensure_pages():
 
 def grow_info():
     ensure_pages()
-    return api(PAGES["grow"], BASE + "/user/info").get("data") or {}
+    page = PAGES["grow"]
+    d = api(page, BASE + "/user/info").get("data") or {}
+    if not d.get("domain_name"):
+        # 平台 12-20 改版后 /user/info 不再返回 domain_name，退到成长中心页头的账号名
+        try:
+            name = (page.locator(".my-acct").first.inner_text(timeout=3000) or "").strip()
+            if name:
+                d["domain_name"] = name
+        except Exception:
+            pass
+    return d
 
 
 def grow_tasks():
@@ -3385,7 +3395,6 @@ def refresh_summary():
     try:
         info = grow_info()
         grow = grow_tasks().get("records") or []
-        harm = harmony_tasks()
     except AuthExpired:
         STATE["summary"] = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "error": "登录态失效"}
         return "auth"
@@ -3394,6 +3403,16 @@ def refresh_summary():
     except Exception as e:
         STATE["summary"] = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "error": str(e)[:120]}
         return "err"
+    harm, harm_err = [], ""
+    try:
+        harm = harmony_tasks()
+    except AuthExpired:
+        STATE["summary"] = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "error": "登录态失效"}
+        return "auth"
+    except BrowserDead:
+        raise
+    except Exception as e:
+        harm_err = str(e)[:90]   # 平台已把鸿蒙任务接口下掉（404）也要出成长中心这部分汇总
     rows = []
     for t in grow:
         rows.append({"src": "成长中心", "title": t.get("title"), "points": t.get("points"),
@@ -3407,6 +3426,8 @@ def refresh_summary():
     STATE["summary"] = {"at": time.strftime("%Y-%m-%d %H:%M:%S"),
                         "date": time.strftime("%Y-%m-%d"),
                         "done": sum(1 for r in rows if r["done"]), "total": len(rows)}
+    if harm_err:
+        STATE["summary"]["harmony_error"] = harm_err
     return "ok"
 
 
@@ -3563,8 +3584,15 @@ def run_daily(today, force=False, scope="all"):
         try:
             grow = {t.get("task_tag"): bool(t.get("is_finish"))
                     for t in (grow_tasks().get("records") or [])}
-            harm = {t.get("task_key"): (t.get("today_status") or t.get("record_status"))
-                    for t in harmony_tasks()}
+            try:
+                harm = {t.get("task_key"): (t.get("today_status") or t.get("record_status"))
+                        for t in harmony_tasks()}
+            except AuthExpired:
+                raise
+            except BrowserDead:
+                raise
+            except Exception:
+                harm = {}      # 鸿蒙任务接口已下线（404），日报只记成长中心
             rep = {"date": today, "points": STATE.get("points"), "grow": grow, "harmony": harm,
                    "at": time.strftime("%Y-%m-%d %H:%M:%S")}
             (DATA / ("report_%s.json" % today)).write_text(json.dumps(rep, ensure_ascii=False, indent=1))
