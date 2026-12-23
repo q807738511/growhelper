@@ -79,6 +79,20 @@ label.chk{display:flex;align-items:center;gap:6px;color:var(--fg);font-size:13px
 .sysrow .val{font-size:13px}
 .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(12px);background:#4b3d2c;color:#fdf6e7;padding:9px 16px;border-radius:8px;font-size:13px;opacity:0;pointer-events:none;transition:.22s;box-shadow:0 6px 16px rgba(60,45,26,.28);max-width:80vw}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+/* ---- 规则切换：任务开关（药丸） ---- */
+.rules{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:0 22px}
+.rl{display:flex;align-items:center;gap:10px;padding:8px 2px;border-bottom:1px solid #f0e6d0}
+.rl .t{flex:1;min-width:0}
+.rl .t b{font-weight:500;font-size:13px;display:block;line-height:1.45}
+.rl .t span{color:var(--dim);font-size:11.5px}
+.pill{position:relative;flex:0 0 auto;width:46px;height:24px;border-radius:99px;padding:0;border:1px solid #d8c7a4;
+  background:#efe3c9;cursor:pointer;transition:background .18s,border-color .18s}
+.pill:after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;
+  background:#fffaf0;box-shadow:0 1px 3px rgba(90,70,40,.32);transition:left .18s}
+.pill.on{background:var(--acc);border-color:var(--acc)}
+.pill.on:after{left:24px;background:#fff9ec}
+.pill[disabled]{opacity:.5;cursor:not-allowed}
+.pill:focus-visible{outline:2px solid #c9a35a;outline-offset:2px}
 /* ---- 平台公告滚动条 ---- */
 .ticker{background:#fdf1d6;border-bottom:1px solid #ecd9ae;color:#7a5a1e;font-size:12.5px}
 .ticker .tkin{display:flex;align-items:center;gap:10px;max-width:1080px;margin:0 auto;padding:6px 24px;overflow:hidden}
@@ -166,6 +180,12 @@ label.chk{display:flex;align-items:center;gap:6px;color:var(--fg);font-size:13px
       </div>
     </div>
 
+    <div class="card"><h2>规则切换</h2>
+      <div class="muted" style="margin-bottom:8px">每个任务一个开关：关闭后自动流程不跑、故障切换里的「重试」也会被拒绝（「打开页面」仍可手动操作）。平台 12-20 起只保留签到，默认仅「每日签到」开启，其余默认关闭。</div>
+      <div id="rules"><div class="muted">读取中…</div></div>
+      <div class="muted" id="rulenote" style="margin-top:8px"></div>
+    </div>
+
     <div class="card"><h2>告警 / 通知推送</h2>
       <div class="airow"><label>渠道</label>
         <select class="inp" id="al_kind">
@@ -228,7 +248,7 @@ function route(){
   Array.prototype.forEach.call(document.querySelectorAll('#nav a'),function(a){a.className=a.getAttribute('data-p')===p?'on':''});
   if(p==='failover'&&!ACTIONS){loadActions()}
   if(p==='logs'){var l=$('#log');l.scrollTop=l.scrollHeight}
-  if(p==='sys'){if(!$('#ai_state')._loaded){loadAI();loadAlert()}}
+  if(p==='sys'){if(!$('#ai_state')._loaded){loadAI();loadAlert()}if(!RULES)loadRules()}
 }
 window.addEventListener('hashchange',route);
 
@@ -295,6 +315,45 @@ function loadActions(){
   }).catch(function(){ $('#fxnote').textContent='读取任务清单失败' });
 }
 
+var RULES=null;
+function renderRules(d){
+  RULES=d;
+  var items=(d&&d.items)||[];
+  var on=0;
+  var html=items.map(function(it){
+    if(it.enabled)on++;
+    return '<div class="rl"><div class="t"><b>'+esc(it.title)+'</b><span>'+esc(it.points)+' 分 · '+esc(it.cycle)+
+      (it.mode==='manual'?' · 手动':'')+'</span></div>'+
+      '<button class="pill'+(it.enabled?' on':'')+'" type="button" data-tag="'+esc(it.tag)+'" '+
+      'aria-pressed="'+(it.enabled?'true':'false')+'" aria-label="'+esc(it.title)+'" '+
+      'title="'+(it.enabled?'已启用，点一下关闭':'已关闭，点一下启用')+'"></button></div>';
+  }).join('');
+  var box=$('#rules'); if(box && items.length) box.innerHTML='<div class="rules">'+html+'</div>';
+  var nt=$('#rulenote'); if(nt) nt.textContent='已启用 '+on+' / '+items.length+' 项';
+}
+function loadRules(){
+  fetch('/api/rules',{cache:'no-store'}).then(function(r){return r.json()}).then(renderRules)
+    .catch(function(){var nt=$('#rulenote'); if(nt) nt.textContent='读取失败'});
+}
+document.addEventListener('click',function(e){
+  var b=e.target.closest ? e.target.closest('#rules .pill') : null;
+  if(!b||b.disabled)return;
+  var tag=b.getAttribute('data-tag');
+  var on=!b.classList.contains('on');
+  b.disabled=true;
+  fetch('/api/rules',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({tag:tag,enabled:on})})
+  .then(function(r){return r.json()}).then(function(j){
+    if(j&&j.items){
+      renderRules({items:j.items});
+      var hit=j.items.filter(function(x){return x.tag===tag})[0]||{};
+      toast((on?'已开启：':'已关闭：')+(hit.title||tag));
+    }
+    else {b.disabled=false;toast((j&&j.error)||'保存失败')}
+    if(ACTIONS)loadActions();
+  }).catch(function(){b.disabled=false;toast('保存失败')});
+});
+
 function renderActions(){
   if(!ACTIONS||!ACTIONS.items)return;
   var dn=ACTIONS.done||{};
@@ -305,9 +364,10 @@ function renderActions(){
     if(!g[1].length)return '';
     var rows=g[1].map(function(it){
       var done=(it.tag in dn)?dn[it.tag]:!!it.done;
-      var st=done?'<span class="chip ok">已完成</span>':'<span class="chip nd">未完成</span>';
+      var off=(it.enabled===false);
+      var st=off?'<span class="chip na">已关闭</span>':(done?'<span class="chip ok">已完成</span>':'<span class="chip nd">未完成</span>');
       var btns=it.mode==='auto'
-        ? '<button class="ghost sm" data-act="retry" data-tag="'+esc(it.tag)+'">'+(done?'重跑':'重试')+'</button>'
+        ? '<button class="ghost sm" data-act="retry" data-tag="'+esc(it.tag)+'"'+(off?' disabled title="规则切换里已关闭"':'')+'>'+(done?'重跑':'重试')+'</button>'
         : '';
       var lead=it.mode==='auto'?'':'<span class="chip na">手动</span> ';
       return '<div class=fx><div class=t><b>'+esc(it.title)+'</b>'+

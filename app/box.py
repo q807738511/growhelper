@@ -41,7 +41,7 @@ HANDS_ON = "https://hands-on-agent.developer.huaweicloud.com/#tasks"
 
 BASE = "https://grow-dataset.developer.huaweicloud.com/api/v1/hdgrowservice"
 
-VERSION = "0.3.10"
+VERSION = "0.4.0"
 PORT = int(os.getenv("BOX_PORT", "8799"))
 VNC_PORT = os.getenv("VNC_PORT", "8898")
 # noVNC/websockify 只在容器内监听（host 网络下绑 127.0.0.1 = 仅本机可达），对外统一走 BOX_PORT
@@ -2401,6 +2401,9 @@ def deferred_check():
         if time.time() < (it.get("at") or 0):
             continue
         DEFER.pop(tag, None)
+        if not task_on(tag):
+            log("⏸ 规则切换已关闭，丢弃补跑：%s" % it["title"])
+            continue
         try:
             if _grow_done(tag):
                 log("「%s」已到账，跳过补跑" % it["title"])
@@ -3292,15 +3295,24 @@ def agent_issue_weekly():
 
 def weekly_agent_tasks():
     log("—— 每周任务（Agent 开发实践中心）——")
-    a = b = False
-    try:
-        a = agent_star_weekly()
-    except Exception as e:
-        log("每周 Star 异常：%s" % str(e)[:120])
-    try:
-        b = agent_issue_weekly()
-    except Exception as e:
-        log("每周 Issue 异常：%s" % str(e)[:120])
+    sw = task_switch()
+    a = b = True
+    if sw.get("star_practice_repo"):
+        a = False
+        try:
+            a = agent_star_weekly()
+        except Exception as e:
+            log("每周 Star 异常：%s" % str(e)[:120])
+    else:
+        log("⏸ 规则切换已关闭，跳过：每周Star一个Agent开发实践中心代码仓")
+    if sw.get("issue_feedback_practice_repo"):
+        b = False
+        try:
+            b = agent_issue_weekly()
+        except Exception as e:
+            log("每周 Issue 异常：%s" % str(e)[:120])
+    else:
+        log("⏸ 规则切换已关闭，跳过：每周给Agent开发实践中心代码仓提 Issue")
     return a and b
 
 
@@ -3399,29 +3411,48 @@ def refresh_summary():
 
 
 def run_daily(today, force=False, scope="all"):
-    """scope: all=日+周（手动「立即跑一次」）/ daily=只跑日任务 / weekly=只跑周任务。"""
+    """scope: all=日+周（手动「立即跑一次」）/ daily=只跑日任务 / weekly=只跑周任务。
+
+    每个环节先看规则切换（task_switch）：关闭的任务直接跳过，不计入「未完成」告警。
+    """
+    sw = task_switch()
+
+    def on(*tags):
+        return any(sw.get(t) for t in tags)
+
+    def skipped(title):
+        log("⏸ 规则切换已关闭，跳过：%s" % title)
+
     if scope == "weekly":
         log("—— 周任务开始 ——")
     else:
         log("—— 日任务开始 ——" if scope == "all" else "—— 日任务开始（仅日任务）——")
     if scope != "weekly":
-        try:
-            r = api(PAGES["grow"], BASE + "/user/sign-in", "POST", {}).get("data") or {}
-            log("签到返回：%s" % json.dumps(r, ensure_ascii=False)[:160])
-        except AuthExpired:
-            STATE["state"] = "need_login"
-            log("签到失败：登录态失效")
-            return
-        except Exception as e:
-            log("签到失败：%s" % e)
-        try:
-            view_case_daily()
-        except AuthExpired:
-            STATE["state"] = "need_login"
-            log("浏览案例环节登录态失效")
-        except Exception as e:
-            log("浏览案例环节异常：%s" % e)
-        if os.getenv("DO_DEVSPACE", "1") == "1":
+        if sw.get("daily_login"):
+            try:
+                r = api(PAGES["grow"], BASE + "/user/sign-in", "POST", {}).get("data") or {}
+                log("签到返回：%s" % json.dumps(r, ensure_ascii=False)[:160])
+            except AuthExpired:
+                STATE["state"] = "need_login"
+                log("签到失败：登录态失效")
+                return
+            except Exception as e:
+                log("签到失败：%s" % e)
+        else:
+            skipped("每日签到")
+        if on("hm_daily_case_view", "case-view-daily"):
+            try:
+                view_case_daily()
+            except AuthExpired:
+                STATE["state"] = "need_login"
+                log("浏览案例环节登录态失效")
+            except Exception as e:
+                log("浏览案例环节异常：%s" % e)
+        else:
+            skipped("每日浏览一个鸿蒙案例")
+        if not sw.get("ai_devspace_try"):
+            skipped("体验 AI DevSpace")
+        elif os.getenv("DO_DEVSPACE", "1") == "1":
             try:
                 enter_devspace_daily()
             except AuthExpired:
@@ -3431,7 +3462,9 @@ def run_daily(today, force=False, scope="all"):
                 log("DevSpace 环节异常：%s" % e)
         else:
             log("跳过 DevSpace（DO_DEVSPACE=0）")
-        if os.getenv("DO_STAR", "1") == "1":
+        if not on("hm_star_case_repo", "gitcode-star"):
+            skipped("Star 一个鸿蒙案例代码仓")
+        elif os.getenv("DO_STAR", "1") == "1":
             try:
                 star_case_daily()
             except AuthExpired:
@@ -3445,47 +3478,59 @@ def run_daily(today, force=False, scope="all"):
             log("跳过 Star 任务（DO_STAR=0）")
     if os.getenv("DO_AIDEV", "1") == "1":
         if scope != "weekly":
-            try:
-                ai_native_case_daily()
-            except AuthExpired:
-                STATE["state"] = "need_login"
-                log("AI云原生案例环节登录态失效")
-            except BrowserDead:
-                raise
-            except Exception as e:
-                log("AI云原生案例环节异常：%s" % e)
+            if sw.get("ai_native_daily_case"):
+                try:
+                    ai_native_case_daily()
+                except AuthExpired:
+                    STATE["state"] = "need_login"
+                    log("AI云原生案例环节登录态失效")
+                except BrowserDead:
+                    raise
+                except Exception as e:
+                    log("AI云原生案例环节异常：%s" % e)
+            else:
+                skipped("体验AI云原生实践案例")
         if scope != "daily":
-            try:
-                ai_native_issue_weekly()
-            except AuthExpired:
-                STATE["state"] = "need_login"
-                log("AI云原生 Issue 环节登录态失效")
-            except BrowserDead:
-                raise
-            except Exception as e:
-                log("AI云原生 Issue 环节异常：%s" % e)
-            try:
-                weekly_agent_tasks()
-            except AuthExpired:
-                STATE["state"] = "need_login"
-                log("每周 Agent 任务环节登录态失效")
-            except BrowserDead:
-                raise
-            except Exception as e:
-                log("每周 Agent 任务环节异常：%s" % e)
+            if sw.get("ai_native_weekly_issue"):
+                try:
+                    ai_native_issue_weekly()
+                except AuthExpired:
+                    STATE["state"] = "need_login"
+                    log("AI云原生 Issue 环节登录态失效")
+                except BrowserDead:
+                    raise
+                except Exception as e:
+                    log("AI云原生 Issue 环节异常：%s" % e)
+            else:
+                skipped("给AI云原生开发实践中心提 Issue")
+            if on("star_practice_repo", "issue_feedback_practice_repo"):
+                try:
+                    weekly_agent_tasks()
+                except AuthExpired:
+                    STATE["state"] = "need_login"
+                    log("每周 Agent 任务环节登录态失效")
+                except BrowserDead:
+                    raise
+                except Exception as e:
+                    log("每周 Agent 任务环节异常：%s" % e)
+            else:
+                skipped("每周 Agent 开发实践中心的任务（Star / Issue）")
     else:
         log("跳过 AI 云原生实践中心任务（DO_AIDEV=0）")
     if scope != "daily":
-        try:
-            tasks = harmony_tasks()
-            cp = next((t for t in tasks if t.get("task_key") == "cloud-practice"), None)
-            if is_done(cp):
-                log("云端实践本周已完成，跳过")
-                STATE["practice"] = "done"
-            else:
-                run_practice()
-        except Exception as e:
-            log("云端实践检查失败：%s" % e)
+        if on("cloud-practice", "hm_weekly_case_experience"):
+            try:
+                tasks = harmony_tasks()
+                cp = next((t for t in tasks if t.get("task_key") == "cloud-practice"), None)
+                if is_done(cp):
+                    log("云端实践本周已完成，跳过")
+                    STATE["practice"] = "done"
+                else:
+                    run_practice()
+            except Exception as e:
+                log("云端实践检查失败：%s" % e)
+        else:
+            skipped("云端实践 / 每周实践一次鸿蒙案例")
     try:
         info = grow_info()
         STATE.update(points=info.get("total_points"), user=info.get("domain_name"))
@@ -3496,15 +3541,22 @@ def run_daily(today, force=False, scope="all"):
         if scope == "weekly":
             log("周任务环节跑完（%s 分）" % STATE.get("points"))
         else:
-            left = [t.get("title") for t in (STATE.get("tasks") or [])
+            rows = STATE.get("tasks") or []
+            enabled_rows = [t for t in rows if sw.get(t.get("tag"))]
+            left = [t.get("title") for t in enabled_rows
                     if not t.get("done") and t.get("tag") not in PENDING]
+            off = [t.get("title") for t in rows if not sw.get(t.get("tag"))]
             if PENDING:
                 log("待平台记账：%s（保活时复查）" % "、".join(v["title"] for v in PENDING.values()))
             if left:
                 notify("daily", "日任务跑完，仍未完成：%s（%s 分）" % ("、".join(left), STATE.get("points")),
                        once_key="daily-left-" + today)
+            elif enabled_rows:
+                log("✅ 已启用的 %d 项任务全部完成（%s 分）" % (len(enabled_rows), STATE.get("points")))
             else:
-                log("✅ 9 项任务全部完成（%s 分）" % STATE.get("points"))
+                log("规则切换里没有任何启用的任务")
+            if off:
+                log("规则切换关闭中：%d 项（控制台 → 系统管理 → 规则切换）" % len(off))
     except Exception as e:
         log("复查失败：%s" % e)
     if scope != "weekly":
@@ -3680,6 +3732,60 @@ TASK_OPEN = {
 }
 
 
+# ---------------- 规则切换（任务开关，落 data/task_switch.json） ----------------
+# 平台 2026-12-20 晚起下线除签到外的全部任务（后续是否恢复未知）。
+# 每个任务一个开关：默认只开签到，其余默认关闭；关闭的任务自动流程/单点重试都不跑。
+SWITCH_FILE = DATA / "task_switch.json"
+SWITCH_DEFAULT_ON = ("daily_login",)
+
+
+def task_switch():
+    """{tag: bool}：data/task_switch.json 覆盖默认；默认只开 daily_login。"""
+    out = {tag: (tag in SWITCH_DEFAULT_ON) for tag in TASK_META}
+    try:
+        d = json.loads(SWITCH_FILE.read_text())
+        if isinstance(d, dict):
+            for tag in out:
+                if tag in d:
+                    out[tag] = bool(d[tag])
+    except Exception:
+        pass
+    return out
+
+
+def task_on(tag):
+    return bool(task_switch().get(tag))
+
+
+def task_switch_set(tag, on):
+    """改一个任务的开关并落盘；返回新的开关表。"""
+    if tag not in TASK_META:
+        return None
+    cur = task_switch()
+    cur[tag] = bool(on)
+    try:
+        SWITCH_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SWITCH_FILE.write_text(json.dumps(cur, ensure_ascii=False, indent=1))
+        try:
+            os.chmod(str(SWITCH_FILE), 0o600)
+        except Exception:
+            pass
+    except Exception as e:
+        log("规则切换落盘失败：%s" % str(e)[:80])
+    log("规则切换：%s → %s" % (TASK_META[tag][0], "开启" if on else "关闭"))
+    return cur
+
+
+def task_rules():
+    """给控制台「规则切换」用：每项任务的开关状态。"""
+    sw = task_switch()
+    rows = []
+    for tag, meta in TASK_META.items():
+        rows.append({"tag": tag, "title": meta[0], "mode": meta[1], "hint": meta[2],
+                     "points": meta[3], "cycle": meta[4], "enabled": bool(sw.get(tag))})
+    return rows
+
+
 def open_task_page(tag):
     """把这个任务的页面开到容器浏览器里（走 VNC 手动点），页面自己会上报。"""
     url = TASK_OPEN.get(tag) or GROW
@@ -3698,6 +3804,9 @@ def run_one_task(tag):
     meta = TASK_META.get(tag)
     if not meta:
         log("未知任务：%s" % tag)
+        return False
+    if not task_on(tag):
+        log("任务「%s」在规则切换中处于关闭状态，先在控制台 → 系统管理 → 规则切换 打开再重跑" % meta[0])
         return False
     if meta[1] != "auto":
         log("任务「%s」没有自动路径，已跳过（请用「打开页面」手动点）" % meta[0])
@@ -3742,12 +3851,14 @@ def task_actions():
     done = {r.get("tag"): bool(r.get("done")) for r in rows}
     pts = {r.get("tag"): r for r in rows}
     harm = {"case-view-daily", "gitcode-star", "cloud-practice"}
+    sw = task_switch()
     items = []
     for tag, meta in TASK_META.items():
         hit = pts.get(tag) or {}
         items.append({"tag": tag, "title": hit.get("title") or meta[0], "mode": meta[1],
                       "hint": meta[2], "points": hit.get("points") or meta[3],
                       "cycle": hit.get("cycle") or meta[4], "done": bool(done.get(tag)),
+                      "enabled": bool(sw.get(tag)),
                       "src": "鸿蒙实践" if tag in harm else "成长中心"})
     return items
 
@@ -3857,6 +3968,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps(self._eval(q.get("t", ["harm"])[0], q.get("js", [""])[0]),
                                   ensure_ascii=False, default=str))
             return
+        if self.path.startswith("/api/rules"):
+            self._send(json.dumps({"items": task_rules(), "default_on": list(SWITCH_DEFAULT_ON)},
+                                  ensure_ascii=False))
+            return
         if self.path.startswith("/api/actions"):
             self._send(json.dumps({"items": task_actions()}, ensure_ascii=False))
             return
@@ -3955,6 +4070,25 @@ class Handler(BaseHTTPRequestHandler):
             self._proxy_http()
 
     def do_POST(self):
+        if self.path.startswith("/api/rules"):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b"{}"
+            try:
+                data = json.loads(raw or b"{}")
+                if not isinstance(data, dict):
+                    data = {}
+            except Exception:
+                data = {}
+            tag = str(data.get("tag") or "").strip()
+            if tag not in TASK_META:
+                self._send(json.dumps({"ok": False, "error": "未知任务：%s" % tag},
+                                      ensure_ascii=False), code=400)
+                return
+            cur = task_switch_set(tag, bool(data.get("enabled")))
+            self._send(json.dumps({"ok": True, "tag": tag,
+                                   "enabled": bool((cur or {}).get(tag)),
+                                   "items": task_rules()}, ensure_ascii=False))
+            return
         if self.path.startswith("/api/aidev"):
             n = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(n) if n else b"{}"
@@ -4064,6 +4198,11 @@ class Handler(BaseHTTPRequestHandler):
             if tag not in TASK_META:
                 self._send(json.dumps({"queued": False, "reason": "未知任务：%s" % tag},
                                       ensure_ascii=False))
+                return
+            if not task_on(tag):
+                self._send(json.dumps({"queued": False,
+                                       "reason": "「%s」在规则切换中已关闭，先在系统管理 → 规则切换 打开"
+                                                 % TASK_META[tag][0]}, ensure_ascii=False))
                 return
             if BUSY or any(j.get("kind") in ("run", "task") for j in JOBS):
                 self._send(json.dumps({"queued": False, "reason": "已有长流程在跑，等它结束再点"},
@@ -4327,7 +4466,11 @@ def main():
                 st = sched_state(now)
                 STATE["schedule"] = st
                 # 00:10:59 之后才用哈希算「今天/本周」的随机时刻；到点且本周期没跑过才跑
-                if st["daily"]["due"]:
+                if st["daily"]["due"] and not any(task_switch().get(t) for t, m in TASK_META.items()
+                                                   if m[4] == "DAILY"):
+                    log("⏸ 规则切换里日任务全部关闭，今天不跑")
+                    mark_daily_done(st["daily"]["day"])
+                elif st["daily"]["due"]:
                     BUSY = True
                     try:
                         run_daily(st["daily"]["day"], scope="daily")
@@ -4344,7 +4487,11 @@ def main():
                         log("日任务异常：%s" % str(e)[:160])
                     finally:
                         BUSY = False
-                if st["weekly"]["due"]:
+                if st["weekly"]["due"] and not any(task_switch().get(t) for t, m in TASK_META.items()
+                                                    if m[4] == "WEEKLY"):
+                    log("⏸ 规则切换里周任务全部关闭，本周不跑")
+                    mark_weekly_done(st["weekly"]["week"])
+                elif st["weekly"]["due"]:
                     BUSY = True
                     try:
                         run_daily(today, scope="weekly")
